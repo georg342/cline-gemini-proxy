@@ -743,3 +743,23 @@ def test_requests_concorrentes_compartilham_estado(monkeypatch):
     assert chamadas.count("m2") >= 1
 
 
+def test_teto_de_espera_total_por_requisicao(monkeypatch):
+    esperas: list[float] = []
+
+    async def fake_wait(seconds):
+        esperas.append(seconds)
+
+    async def fake_generate(client, config, model, payload, stream):
+        return quota_sem_header("90s")
+
+    monkeypatch.setattr(proxy, "_wait", fake_wait)
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["m1"], max_attempts=4, retry_wait=90.0)
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 429
+    assert sum(esperas) <= proxy.MAX_TOTAL_WAIT
+    assert resposta.headers["retry-after"] == "90"
+
+

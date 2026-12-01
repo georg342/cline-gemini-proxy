@@ -56,6 +56,11 @@ STREAM_READ_TIMEOUT = 180.0
 # tudo isso e pior do que devolver 429 com o `retry-after` na mao do cliente.
 MAX_WAIT = 120.0
 
+# Teto global de espera total acumulada por requisicao.
+MAX_TOTAL_WAIT = 180.0
+
+
+
 # Bypass oficial do Google quando o cliente nao preservou a thought_signature
 # real. Ver https://ai.google.dev/gemini-api/docs/thought-signatures
 SKIP_SIG = "skip_thought_signature_validator"
@@ -800,6 +805,7 @@ async def call_gemini(
     indisponiveis: dict[str, str] = {}  # modelo -> motivo do 404 visto nesta chamada
     falha_upstream: tuple[int, str] | None = None  # (status, mensagem) de 5xx ou rede
     falha_cliente: tuple[int, str] | None = None  # (status, mensagem) de 400 (nao 401/403/404)
+    total_wait = 0.0
 
     for attempt in range(1, attempts + 1):
         cota_esgotada = False
@@ -900,12 +906,13 @@ async def call_gemini(
         now = time.monotonic()
         restante = max(min(state.cooldown.get(m, now) - now for m in vivos), 0.0)
         wait = retry_after if retry_after is not None else (restante or fallback_wait)
-        if wait > MAX_WAIT:
-            # cota diaria (retryDelay de horas): nao vale segurar a requisicao
-            emit(f"espera de {wait:.0f}s passa do limite de {MAX_WAIT:.0f}s -> 429 ao cliente")
+        if wait > MAX_WAIT or (total_wait + wait) > MAX_TOTAL_WAIT:
+            # cota diaria (retryDelay de horas) ou teto total ultrapassado
+            emit(f"espera de {wait:.0f}s (total acumulado {total_wait:.0f}s) passa do limite -> 429 ao cliente")
             break
         emit(f"todos os modelos esgotados ({', '.join(vivos)}); aguardando {wait:.0f}s")
         await _wait(wait)
+        total_wait += wait
         for model in vivos:  # libera o cooldown depois da espera
             state.cooldown.pop(model, None)
         retry_after = None
