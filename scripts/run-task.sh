@@ -6,6 +6,8 @@
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO" || exit 1
+# aviso padrao (ntfy/webhook) em ~/.cline-proxy-notify
+[ -f "$HOME/.cline-proxy-notify" ] && . "$HOME/.cline-proxy-notify"
 
 PROMPT=""; CWD="$PWD"; ROUNDS=1
 MODEL=${MODEL:-gemini-flash-lite-latest}
@@ -73,21 +75,7 @@ touch "$RUN/DONE"
 RESUMO=$(grep -E '^(iter|pytest|abertos|DONE)' "$RUN/summary.txt" | tr '\n' ' ')
 TITULO="Cline ok: $(basename "$PROMPT" .md) ${DUR}s"
 case "$RESUMO" in *"abertos=0"*) TITULO="Cline PRONTO: $(basename "$PROMPT" .md) ${DUR}s" ;; *abertos=*) TITULO="Cline PENDENTE: $(basename "$PROMPT" .md) ${DUR}s" ;; esac
-AVISOU=0
-if command -v termux-notification >/dev/null 2>&1; then
-  # o comando pendura se o app Termux:API nao estiver instalado: sempre com timeout
-  if timeout 5 termux-notification --title "$TITULO" --content "$RESUMO" --priority high >/dev/null 2>&1; then
-    AVISOU=1
-    timeout 3 termux-vibrate -d 400 >/dev/null 2>&1 || true
-  fi
-fi
-if [ "$AVISOU" = 0 ] && [ -n "${NTIFY_URL:-}" ]; then
-  curl -s -m 10 -d "$TITULO | $RESUMO" "$NTIFY_URL" >/dev/null 2>&1 && AVISOU=1
-fi
-if [ "$AVISOU" = 0 ]; then
-  # ultimo recurso: aviso em arquivo (o `tail -f` do outro terminal ve)
-  echo "$TITULO | $RESUMO" >> "$RUN/AVISO.txt"
-fi
+"$REPO/scripts/notify.sh" "$TITULO" "$RESUMO" "$RUN"
 printf '\a'
 echo "DONE $TITULO"
 echo "$RESUMO"

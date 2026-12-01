@@ -136,6 +136,8 @@ class State:
     config: Config
     log: LogBus = field(default_factory=LogBus)
     cooldown: dict[str, float] = field(default_factory=dict)
+    key_cooldown: dict[tuple[str, str], float] = field(default_factory=dict)
+    chaves_invalidas: set[str] = field(default_factory=set)
     signatures: ThoughtSignatureCache = field(default_factory=ThoughtSignatureCache)
     # modelo -> motivo do 404. Retirado continua retirado ate reiniciar o proxy.
     retirados: dict[str, str] = field(default_factory=dict)
@@ -679,6 +681,7 @@ async def _generate(
     model: str,
     payload: dict[str, Any],
     stream: bool,
+    api_key: str | None = None,
 ) -> httpx.Response:
     """Uma chamada ao Gemini. Separada para permitir teste com fake."""
     # Stream usa timeout de leitura curto: conexao morta vira erro em minutos,
@@ -688,10 +691,11 @@ async def _generate(
         if stream
         else httpx.USE_CLIENT_DEFAULT
     )
+    key = api_key if api_key is not None else config.resolved_api_key()
     return await client.post(
         _endpoint(config, model, stream),
         json=payload,
-        headers={"x-goog-api-key": config.resolved_api_key()},
+        headers={"x-goog-api-key": key},
         timeout=timeout,
     )
 
@@ -977,16 +981,19 @@ def create_app(state: State) -> FastAPI:
     @app.get("/health")
     async def health() -> dict[str, Any]:
         cooldown = {
-            m: int(t - time.monotonic())
-            for m, t in state.cooldown.items()
+            f"{m} (chave {k})": int(t - time.monotonic())
+            for (m, k), t in state.key_cooldown.items()
             if t > time.monotonic()
         }
         return {
             "status": "ok",
             "models": state.config.models,
+            "keys": [
+                f"{k[:2]}...{k[-3:]}" for k in state.config.resolved_api_keys()
+            ],
             "retired": dict(state.retirados),
             "port": state.config.port,
-            "cooldown": cooldown,
+            "keys_in_cooldown": cooldown,
         }
 
     @app.get("/v1/models")

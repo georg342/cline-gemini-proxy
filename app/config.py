@@ -29,12 +29,35 @@ class Config:
     port: int = DEFAULT_PORT
     retry_wait: float = DEFAULT_RETRY_WAIT
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
+    api_keys: list[str] = field(default_factory=list)
     api_key: str = ""
     upstream: str = DEFAULT_UPSTREAM
 
+    def resolved_api_keys(self) -> list[str]:
+        """Lista limpa de chaves: config.api_keys, senão GEMINI_API_KEYS (vírgula), senão api_key, senão GEMINI_API_KEY."""
+        keys: list[str] = []
+        for k in self.api_keys:
+            if isinstance(k, str):
+                cleaned = k.strip()
+                if cleaned and cleaned not in keys:
+                    keys.append(cleaned)
+        env_keys = os.environ.get("GEMINI_API_KEYS", "")
+        if env_keys:
+            for k in env_keys.split(","):
+                cleaned = k.strip()
+                if cleaned and cleaned not in keys:
+                    keys.append(cleaned)
+        if not keys and self.api_key.strip():
+            keys.append(self.api_key.strip())
+        single_env = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not keys and single_env:
+            keys.append(single_env)
+        return keys
+
     def resolved_api_key(self) -> str:
-        """Chave da TUI/config tem prioridade; senão usa GEMINI_API_KEY."""
-        return self.api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+        """Primeira chave resolvida ou string vazia."""
+        keys = self.resolved_api_keys()
+        return keys[0] if keys else ""
 
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/v1"
@@ -101,6 +124,9 @@ def load(path: Path | None = None) -> Config:
     retry_wait = data.get("retry_wait")
     if isinstance(retry_wait, (int, float)):
         config.retry_wait = float(retry_wait)
+    api_keys = data.get("api_keys")
+    if isinstance(api_keys, list):
+        config.api_keys = [str(item) for item in api_keys]
     for attr in ("api_key", "upstream"):
         value = data.get(attr)
         if isinstance(value, str):
@@ -122,6 +148,7 @@ def save(config: Config, path: Path | None = None) -> Path:
         f"port = {config.port}",
         f"retry_wait = {float(config.retry_wait)}",
         f"max_attempts = {config.max_attempts}",
+        f"api_keys = [{', '.join(_toml_str(k) for k in config.api_keys)}]",
         f"api_key = {_toml_str(config.api_key)}",
         f"upstream = {_toml_str(config.upstream)}",
         "",
