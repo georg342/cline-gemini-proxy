@@ -29,8 +29,6 @@ Screen { background: $surface; }
 Footer { background: $boost; }
 """
 
-CAMPOS = ("port", "wait", "attempts", "key")
-
 
 class ProxyTui(App[None]):
     """Tela unica, vertical, pensada para tela estreita de celular."""
