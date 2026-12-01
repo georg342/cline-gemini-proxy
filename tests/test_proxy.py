@@ -232,10 +232,11 @@ def test_health_mostra_cooldown_restante(monkeypatch):
         post(client)
         resp = client.get("/health")
         data = resp.json()
-        assert any(k.startswith("m1") for k in data["keys_in_cooldown"])
-        for k in data["keys_in_cooldown"]:
+        # cooldown por modelo (o por (modelo, chave) depende da rotacao multi-chave)
+        assert any(k.startswith("m1") for k in data["cooldown"])
+        for k, v in data["cooldown"].items():
             if k.startswith("m1"):
-                assert data["keys_in_cooldown"][k] > 0
+                assert v > 0
 
 class StreamQueCai:
     """Resposta falsa que entrega algumas linhas e morre no meio."""
