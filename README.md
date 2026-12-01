@@ -159,6 +159,28 @@ Modelos em cooldown são pulados nas requisições seguintes, então o Cline nã
 uma chamada por requisição em modelo sabidamente esgotado. Erros que não são 429
 (400, 403, 404) são devolvidos na hora, com a mensagem original do Gemini.
 
+### Quando algo dá errado (nada fica em silêncio)
+
+O proxy nunca fecha um stream fingindo que deu tudo certo. Se algo falhar, o
+cliente recebe um evento de erro e o log da TUI mostra o motivo:
+
+```
+data: {"error": {"message": "gemini-2.5-flash: ...", "type": "upstream_error", "code": 502}}
+data: [DONE]
+```
+
+| Situação | O que o cliente recebe |
+|----------|------------------------|
+| Gemini responde HTTP 200 com `{"error": ...}` dentro do SSE | evento de erro com a mensagem original |
+| prompt bloqueado (`promptFeedback.blockReason`, ex.: `SAFETY`) | evento de erro com o motivo |
+| conexão cai no meio do stream | evento de erro `conexao com o Gemini caiu no meio do stream` |
+| 180 s sem nenhum dado do Gemini (conexão morta) | evento de erro por timeout de leitura |
+| stream acaba sem `finishReason` | evento de erro `resposta incompleta` — nunca um `stop` falso |
+| resposta normal sem `candidates` (sem stream) | HTTP 502 com o motivo |
+
+O timeout de leitura do stream é próprio (`STREAM_READ_TIMEOUT = 180` s em
+`app/proxy.py`); chamadas sem stream seguem com os 900 s do cliente HTTP.
+
 ### Configurar e testar os modelos do Gemini
 
 **1. Descobrir quais modelos a sua chave enxerga** (direto no Gemini, sem proxy):
@@ -277,14 +299,17 @@ python -m pytest -q
 
 Cobrem: troca de modelo no 429, 429 final apenas quando tudo esgotou, modelo único
 com espera, uso de `Retry-After` só no fallback, tradução de SSE, conversão de
-`tool_calls`, persistência do `config.toml` e montagem da TUI.
+`tool_calls`, persistência do `config.toml` e montagem da TUI. Também cobrem as
+falhas do stream (erro no corpo, prompt bloqueado, queda de conexão, stream
+truncado) e o `index`/id estáveis das tool calls.
 
 
 ## Limites conhecidos
 
 - Function calls em streaming saem em **um chunk por chamada** (argumentos completos
-  de uma vez), não incremental: o Cline monta a chamada normalmente, só perde o
-  "digitando" dos argumentos.
+  de uma vez), não incremental: o Cline monta a chamada normalmente e executa a
+  ferramenta igual; só perde o "digitando" dos argumentos. Cada chamada leva
+  `index` e id fixo, e o mesmo `functionCall` repetido no stream sai uma vez só.
 - Imagens só como `data:` URI; `image_url` com `http(s)` é ignorada na conversão.
 - Parts de "pensamento" (`thought: true`) do Gemini 2.5 são descartados.
 - Cooldown de modelo vive só na memória: reiniciar o proxy zera.
@@ -298,6 +323,7 @@ com espera, uso de `Retry-After` só no fallback, tradução de SSE, conversão 
 | `ERRO: nao subiu na porta 8787 (porta ocupada?)` | outro processo usa a porta: `pkill -f "python -m app"` ou troque a porta na TUI |
 | `401 ... Defina GEMINI_API_KEY` | chave ausente: exporte a variável ou preencha na TUI |
 | Cline recebe 429 | todos os modelos e tentativas esgotaram — veja o log; aumente `retry_wait`/lista |
+| Cline mostra erro no meio da resposta | é o proxy avisando: veja o log (queda de conexão, prompt bloqueado, timeout de 180 s ou resposta incompleta) |
 | `TUI indisponivel` | `pip install textual` ou use o menu de fallback: `python -m app --tui rich` |
 | Log cortado no celular | vire o aparelho na horizontal; a TUI se adapta |
 

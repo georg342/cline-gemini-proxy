@@ -81,6 +81,7 @@ def test_resposta_converte_function_call():
     chamada = escolha["message"]["tool_calls"][0]
     assert chamada["function"]["name"] == "list_files"
     assert chamada["function"]["arguments"] == '{"path": "."}'
+    assert "index" not in chamada  # `index` so existe no delta de streaming
     assert converted["usage"]["total_tokens"] == 3
 
 

@@ -37,6 +37,10 @@ FINISH_REASONS = {
 
 TOOL_CHOICES = {"auto": "AUTO", "none": "NONE", "required": "ANY"}
 
+# Sem nenhum dado do Gemini por esse tempo o stream e dado como morto e o
+# cliente recebe um erro, em vez de ficar esperando o timeout global de 900s.
+STREAM_READ_TIMEOUT = 180.0
+
 
 class LogBus:
     """Buffer de log em memória com assinantes (a TUI escuta aqui)."""
@@ -259,22 +263,64 @@ def _text_of(parts: list[dict[str, Any]]) -> str:
     )
 
 
-def _tool_calls(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    calls = []
+@dataclass
+class ToolCallIds:
+    """Index/id estaveis das tool calls de um mesmo stream.
+
+    O cliente agrupa os deltas de tool call pelo campo `index`. Como o Gemini
+    manda a chamada inteira de uma vez, o caso que importa e o mesmo
+    `functionCall` aparecer em dois eventos: sem isso o Cline veria duas
+    ferramentas (ou, com id e index iguais, juntaria os argumentos e quebraria
+    o JSON).
+    """
+
+    _vistos: dict[tuple[str, str, int], tuple[int, str]] = field(default_factory=dict)
+
+    def obter(self, name: str, arguments: str, ocorrencia: int = 0) -> tuple[int, str, bool]:
+        """Devolve (index, id, e_nova) da chamada; repeticao conta como nao nova."""
+        chave = (name, arguments, ocorrencia)
+        if chave not in self._vistos:
+            self._vistos[chave] = (len(self._vistos), f"call_{uuid.uuid4().hex[:12]}")
+            index, call_id = self._vistos[chave]
+            return index, call_id, True
+        index, call_id = self._vistos[chave]
+        return index, call_id, False
+
+
+def _tool_calls(
+    parts: list[dict[str, Any]], ids: ToolCallIds | None = None
+) -> list[dict[str, Any]]:
+    """Converte functionCall em tool_calls do OpenAI.
+
+    Com `ids` (streaming) a chamada ganha `index` e id estavel, e uma repeticao
+    do mesmo `functionCall` nao e emitida de novo. Sem `ids` (resposta unica)
+    o formato e o de `message.tool_calls`, que nao tem `index`.
+    """
+    calls: list[dict[str, Any]] = []
+    ocorrencias: dict[tuple[str, str], int] = {}
     for part in parts:
         function = part.get("functionCall")
         if not function:
             continue
-        calls.append(
-            {
-                "id": f"call_{uuid.uuid4().hex[:12]}",
-                "type": "function",
-                "function": {
-                    "name": function.get("name", "tool"),
-                    "arguments": json.dumps(function.get("args") or {}, ensure_ascii=False),
-                },
-            }
-        )
+        name = str(function.get("name") or "tool")
+        arguments = json.dumps(function.get("args") or {}, ensure_ascii=False)
+        chave = (name, arguments)
+        ocorrencia = ocorrencias.get(chave, 0)
+        ocorrencias[chave] = ocorrencia + 1
+        call: dict[str, Any] = {
+            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        }
+        if ids is None:
+            calls.append(call)
+            continue
+        index, call_id, nova = ids.obter(name, arguments, ocorrencia)
+        if not nova:
+            continue  # o Gemini repetiu a mesma chamada: ja foi enviada
+        call["id"] = call_id
+        call["index"] = index
+        calls.append(call)
     return calls
 
 
@@ -321,41 +367,84 @@ def _chunk(
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-async def stream_openai(response: httpx.Response, model: str) -> AsyncIterator[str]:
-    """Traduz o SSE do Gemini para chunks no formato OpenAI."""
+def _error_event(message: str, kind: str = "upstream_error", code: int = 502) -> str:
+    """Evento `error` no meio do stream; os clientes OpenAI levantam excecao com ele."""
+    payload = {"error": {"message": message, "type": kind, "code": code}}
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+async def stream_openai(
+    response: httpx.Response, model: str, log: LogCallback | None = None
+) -> AsyncIterator[str]:
+    """Traduz o SSE do Gemini para chunks no formato OpenAI.
+
+    Nada termina em silencio: erro no corpo do Gemini, prompt bloqueado, queda
+    de conexao, tempo esgotado sem resposta ou stream que acaba sem
+    `finishReason` viram um evento `error` (e vao para o log) antes do `[DONE]`,
+    para o cliente nao confundir falha com resposta vazia ou truncada.
+    """
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     finish = "stop"
+    concluido = False  # o Gemini confirmou o fim (finishReason) ou mandou [DONE]
+    ids = ToolCallIds()
+    falha: str | None = None
+
     yield _chunk(completion_id, created, model, {"role": "assistant", "content": ""})
     try:
         async for line in response.aiter_lines():
             if not line.startswith("data:"):
                 continue
             raw = line[5:].strip()
-            if not raw or raw == "[DONE]":
+            if not raw:
+                continue
+            if raw == "[DONE]":
+                concluido = True
                 continue
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(data, dict):
+                continue
+            falha = _body_error(data)
+            if falha:
+                break
             candidate = (data.get("candidates") or [{}])[0]
             parts = (candidate.get("content") or {}).get("parts") or []
             delta: dict[str, Any] = {}
             text = _text_of(parts)
             if text:
                 delta["content"] = text
-            calls = _tool_calls(parts)
+            calls = _tool_calls(parts, ids)
             if calls:
                 delta["tool_calls"] = calls
                 finish = "tool_calls"
             reason = candidate.get("finishReason")
-            if reason and finish != "tool_calls":
-                finish = FINISH_REASONS.get(str(reason), "stop")
+            if reason:
+                concluido = True
+                if finish != "tool_calls":
+                    finish = FINISH_REASONS.get(str(reason), "stop")
             if delta:
                 yield _chunk(completion_id, created, model, delta)
+    except (httpx.HTTPError, OSError) as exc:
+        falha = f"conexao com o Gemini caiu no meio do stream: {exc!r}"
+    except Exception as exc:  # pragma: no cover - defensivo
+        falha = f"erro inesperado no meio do stream: {exc!r}"
     finally:
         await response.aclose()
-    yield _chunk(completion_id, created, model, {}, finish)
+
+    if falha:
+        if log:
+            log(f"stream {model} interrompido: {falha}")
+        yield _error_event(f"{model}: {falha}")
+    elif not concluido:
+        motivo = f"{model}: stream acabou sem finishReason (resposta incompleta)"
+        if log:
+            log(motivo)
+        yield _error_event(motivo)
+    else:
+        yield _chunk(completion_id, created, model, {}, finish)
     yield "data: [DONE]\n\n"
 
 
@@ -397,10 +486,18 @@ async def _generate(
     stream: bool,
 ) -> httpx.Response:
     """Uma chamada ao Gemini. Separada para permitir teste com fake."""
+    # Stream usa timeout de leitura curto: conexao morta vira erro em minutos,
+    # em vez de 900s de tela parada sem nenhuma explicacao.
+    timeout = (
+        httpx.Timeout(connect=20.0, read=STREAM_READ_TIMEOUT, write=60.0, pool=None)
+        if stream
+        else httpx.USE_CLIENT_DEFAULT
+    )
     return await client.post(
         _endpoint(config, model, stream),
         json=payload,
         headers={"x-goog-api-key": config.resolved_api_key()},
+        timeout=timeout,
     )
 
 
@@ -433,6 +530,21 @@ def _error_message(data: dict[str, Any] | None) -> str | None:
     if isinstance(error, str):
         return error
     return None
+
+
+def _block_message(data: dict[str, Any] | None) -> str | None:
+    """Motivo de bloqueio que o Gemini devolve no promptFeedback (sem candidates)."""
+    feedback = (data or {}).get("promptFeedback")
+    if isinstance(feedback, dict):
+        reason = feedback.get("blockReason")
+        if reason:
+            return f"prompt bloqueado pelo Gemini ({reason})"
+    return None
+
+
+def _body_error(data: dict[str, Any] | None) -> str | None:
+    """Erro no corpo: o Gemini pode responder HTTP 200 com {"error": ...} ou bloquear."""
+    return _error_message(data) or _block_message(data)
 
 
 def _error_response(status: int, message: str, kind: str = "upstream_error") -> JSONResponse:
@@ -584,7 +696,7 @@ def create_app(state: State) -> FastAPI:
 
         if stream:
             return StreamingResponse(
-                stream_openai(response, upstream.model),
+                stream_openai(response, upstream.model, state.log.emit),
                 media_type="text/event-stream",
                 headers={"cache-control": "no-cache", "x-model-used": upstream.model},
             )
@@ -593,6 +705,13 @@ def create_app(state: State) -> FastAPI:
         await _discard(response)
         if data is None:
             return _error_response(502, "resposta invalida do Gemini")
+        falha = _body_error(data)
+        if falha:
+            state.log.emit(f"erro no corpo de {upstream.model}: {falha}")
+            return _error_response(502, f"{upstream.model}: {falha}")
+        if not data.get("candidates"):
+            state.log.emit(f"{upstream.model} respondeu sem candidates")
+            return _error_response(502, f"{upstream.model}: resposta sem candidates")
         return JSONResponse(
             to_openai_response(data, upstream.model), headers={"x-model-used": upstream.model}
         )
