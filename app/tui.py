@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import Button, Footer, Input, Label, ListView, ListItem, RichLog, Static
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import (
+    Button,
+    Footer,
+    Input,
+    Label,
+    ListItem,
+    ListView,
+    RichLog,
+    SelectionList,
+    Static,
+)
+
+import httpx
 
 from . import config as config_module
 from .config import Config
+from .discovery import listar_modelos
 from .proxy import ProxyServer, State, new_state
 
 CSS = """
@@ -23,11 +37,56 @@ Screen { background: $surface; }
 #modelos { height: 5; border: tall $accent; }
 #linha-acoes { height: 3; }
 #linha-acoes Button { width: 1fr; margin-right: 1; }
+#discover { width: 100%; margin-top: 1; }
 #save { width: 100%; margin-top: 1; }
 #dica { color: $text-muted; height: auto; margin-top: 1; }
 #log { height: 1fr; border: tall $accent; }
 Footer { background: $boost; }
 """
+
+
+class ModelosScreen(ModalScreen[list[str] | None]):
+    """Checklist dos modelos que a chave enxerga: espaco marca/desmarca."""
+
+    CSS = """
+    ModelosScreen { align: center middle; }
+    #caixa-modelos {
+        width: 96%; max-width: 70; height: 80%;
+        border: thick $accent; background: $surface; padding: 0 1;
+    }
+    #titulo-modelos { color: $text-muted; height: 1; }
+    #opcoes { height: 1fr; }
+    #acoes-modelos { height: 3; }
+    #acoes-modelos Button { width: 1fr; margin-right: 1; }
+    """
+
+    BINDINGS = [("escape", "cancelar", "Cancelar")]
+
+    def __init__(self, disponiveis: list[str], selecionados: list[str]) -> None:
+        super().__init__()
+        self.disponiveis = disponiveis
+        self.selecionados = selecionados
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="caixa-modelos"):
+            yield Label("Espaco marca/desmarca, Enter aplica", id="titulo-modelos")
+            yield SelectionList[str](
+                *[(modelo, modelo, modelo in self.selecionados) for modelo in self.disponiveis],
+                id="opcoes",
+            )
+            with Horizontal(id="acoes-modelos"):
+                yield Button("Aplicar", id="ok", variant="primary")
+                yield Button("Cancelar", id="cancel")
+
+    def action_cancelar(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            self.dismiss(list(self.query_one("#opcoes", SelectionList).selected))
+            return
+        self.dismiss(None)
+
 
 
 class ProxyTui(App[None]):
@@ -39,6 +98,7 @@ class ProxyTui(App[None]):
         ("s", "salvar", "Salvar"),
         ("i", "iniciar", "Iniciar"),
         ("p", "parar", "Parar"),
+        ("d", "descobrir", "Descobrir"),
         ("q", "quit", "Sair"),
     ]
 
@@ -55,6 +115,7 @@ class ProxyTui(App[None]):
             yield Button("Iniciar", id="start", variant="success")
             yield Button("Parar", id="stop", variant="error")
         with VerticalScroll(id="form"):
+            yield Button("Descobrir modelos pela chave", id="discover", variant="default")
             yield Label("Modelos (1o = preferido, 429 passa para o proximo)")
             with Horizontal(id="linha-modelo"):
                 yield Input(placeholder="gemini-2.5-flash", id="novo")
@@ -104,6 +165,7 @@ class ProxyTui(App[None]):
             "remove": self._remover_modelo,
             "up": lambda: self._mover(-1),
             "down": lambda: self._mover(1),
+            "discover": self._descobrir,
             "save": self.action_salvar,
         }
         acao = acoes.get(event.button.id or "")
@@ -129,6 +191,42 @@ class ProxyTui(App[None]):
     def action_parar(self) -> None:
         self.server.stop()
         self._atualizar_status()
+
+    # ------------------------------------------------------------------ #
+    # descoberta automática de modelos
+    # ------------------------------------------------------------------ #
+
+    def _descobrir(self) -> None:
+        self.run_worker(self._buscar_modelos(), name="descobrir", exclusive=True)
+
+    def action_descobrir(self) -> None:
+        self._descobrir()
+
+    async def _buscar_modelos(self) -> None:
+        chave = self.query_one("#key", Input).value.strip() or self.state.config.resolved_api_key()
+        if not chave:
+            self.notify("Informe a API key antes de descobrir", severity="warning")
+            return
+        self.state.log.emit("consultando os modelos disponiveis para a chave...")
+        try:
+            disponiveis = await listar_modelos(chave, self.state.config.upstream)
+        except (httpx.HTTPError, ValueError) as exc:
+            self.state.log.emit(f"falha ao descobrir modelos: {exc}")
+            self.notify(f"Falha ao descobrir: {exc}", severity="error", timeout=8)
+            return
+        if not disponiveis:
+            self.state.log.emit("nenhum modelo com generateContent para esta chave")
+            self.notify("Nenhum modelo utilizavel nessa chave", severity="warning")
+            return
+        self.state.log.emit(f"{len(disponiveis)} modelos disponiveis")
+        escolhidos = await self.push_screen_wait(ModelosScreen(disponiveis, self.models))
+        if not escolhidos:
+            self.state.log.emit("descoberta cancelada")
+            return
+        self.models = escolhidos
+        self._render_modelos()
+        self._aplicar(salvar=True)
+        self.state.log.emit(f"rotacao definida: {', '.join(escolhidos)}")
 
     # ------------------------------------------------------------------ #
     # configuracao
