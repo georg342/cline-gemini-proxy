@@ -126,6 +126,16 @@ Detalhes:
   muda nada.
 - A chamada é `GET {upstream}/models?pageSize=1000` com header `x-goog-api-key`.
 
+
+## Rodando o cline headless (armadilhas)
+
+Ao usar o `cline` CLI em modo `--json` ou automação via Termux, atente-se a:
+
+- **pkill e falsos positivos**: O `pkill -f` por padrão busca o texto no comando inteiro. Se o seu prompt contiver a string de um processo (ex: "corrija o script run.sh"), o `pkill` pode matar o próprio agente Cline. Use IDs de processo ou filtros mais específicos.
+- **Retomada de sessão (`--id`)**: O Cline CLI não retoma sessões (`--id <session>`) sem um TTY (terminal interativo) nesta versão. Em scripts puramente headless, você deve iniciar uma sessão nova ou garantir que o ambiente emule um terminal.
+- **Processos órfãos**: O agente pode deixar processos em background se for interrompido abruptamente (ex: `SIGKILL`). Verifique o `ps` periodicamente.
+- **Persistência de chave (`-k`)**: Usar `-k <chave>` no CLI grava o `lastUsedProvider` no `providers.json` do Cline, o que pode sobrescrever configurações globais indesejadamente.
+
 ## Rotação de modelos
 
 `config.toml` (gerado pela TUI; veja `config.example.toml`):
