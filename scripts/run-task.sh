@@ -55,7 +55,7 @@ INICIO=$(date +%s)
 : > "$RUN/summary.txt"
 for r in $(seq 1 "$ROUNDS"); do
   echo "== rodada $r ==" >> "$RUN/summary.txt"
-  cline -P openai-compatible -k proxy -m "$MODEL" -c "$CWD" --json "$(cat "$PROMPT")" > "$RUN/r$r.log" 2>&1
+  cline -P openai-compatible -k proxy -m "$MODEL" -c "$CWD" --json "$(cat scripts/style-adhd.txt "$PROMPT")" > "$RUN/r$r.log" 2>&1
   ITER=$(grep -o 'iteration":[0-9]*' "$RUN/r$r.log" | tail -1 | cut -d: -f2)
   FINISH=$(grep -o '"finishReason": "[a-z]*"' "$RUN/r$r.log" | tail -1)
   echo "iter=${ITER:-?} ${FINISH}" >> "$RUN/summary.txt"

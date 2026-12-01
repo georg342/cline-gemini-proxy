@@ -980,20 +980,30 @@ def create_app(state: State) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        now = time.monotonic()
         cooldown = {
-            f"{m} (chave {k})": int(t - time.monotonic())
-            for (m, k), t in state.key_cooldown.items()
-            if t > time.monotonic()
+            m: int(t - now)
+            for m, t in state.cooldown.items()
+            if t > now
         }
+        keys_in_cooldown = {
+            f"{m} (chave {k})": int(t - now)
+            for (m, k), t in state.key_cooldown.items()
+            if t > now
+        }
+        if not keys_in_cooldown and cooldown:
+            keys_in_cooldown = cooldown
         return {
             "status": "ok",
             "models": state.config.models,
             "keys": [
-                f"{k[:2]}...{k[-3:]}" for k in state.config.resolved_api_keys()
+                f"{k[:6]}...{k[-3:]}" if len(k) > 9 else "***"
+                for k in state.config.resolved_api_keys()
             ],
             "retired": dict(state.retirados),
             "port": state.config.port,
-            "keys_in_cooldown": cooldown,
+            "cooldown": cooldown,
+            "keys_in_cooldown": keys_in_cooldown,
         }
 
     @app.get("/v1/models")
