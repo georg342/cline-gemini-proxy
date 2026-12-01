@@ -1,0 +1,16 @@
+Auditoria do cline-gemini-proxy (cwd). Leia RELATORIO-LOOP.md e o codigo (app/proxy.py, app/config.py, tests/).
+
+1. Audite e liste problemas de gravidade ALTA/MEDIA que ainda existem, cada um com EVIDENCIA (arquivo:linha ou teste que falha). Nao repita o que ja esta corrigido no relatorio.
+2. Corrija um item por vez: escreva o teste que falha, faca o fix, rode pytest. Nada de funcionalidade sem evidencia.
+3. Se um item nao puder ser corrigido com seguranca, explique em 1 linha e marque PENDENTE.
+4. Rode `python -m pytest -q` (hoje: 68 passed) e mantenha tudo verde.
+
+Escreva RELATORIO-LOOP.md comecando EXATAMENTE com:
+ABERTOS_ALTA_MEDIA: <0 ou lista do que sobrou>
+RODADA: <numero>
+TESTES: <numero real>
+Depois: ## Prova (saida LITERAL de `python -m pytest -q` e `git diff --stat`), ## Tabela de problemas (ID | gravidade | evidencia | status | onde), ## O que ficou aberto e por que.
+
+PROIBIDO fingir: se um fix nao estiver no arquivo, o relatorio deve dizer PENDENTE. Estilo do projeto (pt-BR, docstrings sem acento). Nao mexa em ../cline-proxy-site, nao rode o proxy/cline, nao use pkill.
+
+--- TAREFA EXTRA DESTA RODADA ---

@@ -12,3 +12,7 @@ config.toml
 # Logs e temporários
 *.log
 *.toml.tmp
+
+.runs/
+tasks/done/
+tasks/failed/
