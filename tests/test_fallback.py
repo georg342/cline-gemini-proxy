@@ -7,8 +7,9 @@ from io import StringIO
 from rich.console import Console
 
 from app import config as config_module
+from app import fallback_tui as fallback_module
 from app.config import Config
-from app.fallback_tui import FallbackTui, aplicar_comando_modelos, mascarar
+from app.fallback_tui import FallbackTui, aplicar_comando_modelos, aplicar_selecao, mascarar
 from app.proxy import new_state
 
 
@@ -82,3 +83,36 @@ def test_configurar_valida_numeros(tmp_path, monkeypatch):
     salvo = config_module.load(tmp_path / "config.toml")
     assert salvo.port == 8787  # 'abc' manteve o valor anterior
     assert (salvo.retry_wait, salvo.max_attempts) == (5.0, 3)
+
+
+def test_aplicar_selecao_do_checklist():
+    disponiveis = ["a", "b", "c"]
+
+    assert aplicar_selecao(disponiveis, "1,3") == ["a", "c"]
+    assert aplicar_selecao(disponiveis, "3 1") == ["a", "c"]
+    assert aplicar_selecao(disponiveis, "todos") == disponiveis
+    assert aplicar_selecao(disponiveis, "") is None
+    assert aplicar_selecao(disponiveis, "x") == []
+    assert aplicar_selecao(disponiveis, "9") == []
+
+
+def test_descobrir_pela_chave_salva_rotacao(tmp_path, monkeypatch):
+    monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.toml")
+
+    async def fake_listar(api_key, upstream, timeout=30.0, client=None):
+        return ["a", "b", "c"]
+
+    monkeypatch.setattr(fallback_module, "listar_modelos", fake_listar)
+    saida = StringIO()
+    app = FallbackTui(
+        state=new_state(Config(models=["a"], api_key="")),
+        console=Console(file=saida, width=80),
+        entrada=_script(["8", "chave-nova", "2,3", "0"]),
+    )
+
+    assert app.run() == 0
+
+    salvo = config_module.load(tmp_path / "config.toml")
+    assert salvo.models == ["b", "c"]
+    assert salvo.api_key == "chave-nova"
+
