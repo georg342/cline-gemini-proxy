@@ -17,6 +17,7 @@ chave real, que nunca sai da máquina.
 app/__main__.py     abre a TUI (python -m app)
 app/tui.py          interface Textual (layout vertical, tela de celular)
 app/fallback_tui.py TUI de fallback: rich + prompt_toolkit (menu numerado)
+app/discovery.py    descobre os modelos que a chave enxerga (modo automatico)
 app/proxy.py        servidor FastAPI/Uvicorn + rotação e retry
 app/config.py       leitura/gravação do config.toml
 config.example.toml exemplo de configuração
@@ -96,6 +97,34 @@ No menu **4 modelos** os comandos são:
 
 O `prompt_toolkit` completa os nomes de modelo conhecidos com `Tab`, e o log do
 proxy continua aparecendo na tela enquanto ele roda.
+
+## Modo automático (descobrir modelos pela chave)
+
+Só tem a chave do Gemini? O app lista sozinho o que ela pode usar e você marca o
+que quer — não precisa digitar nome de modelo.
+
+**TUI Textual**
+
+1. Cole a chave no campo **API key**.
+2. Toque em **Descobrir modelos pela chave** (ou tecle `d`).
+3. Abre um checklist com **todos** os modelos que a chave enxerga (só os que
+   suportam `generateContent`). Já vem marcado o que está na sua rotação atual.
+4. `Espaço` marca/desmarca, `Enter`/**Aplicar** confirma, `Esc`/**Cancelar** descarta.
+5. A lista marcada vira a ordem de rotação e é salva no `config.toml` na hora.
+
+**TUI de fallback (rich)**
+
+Menu **8 descobrir modelos pela chave** → informe a chave (Enter usa a atual) →
+a tabela numerada aparece → digite `1,3,5`, ou `todos`, ou Enter para cancelar.
+
+Detalhes:
+
+- A ordem vem da API; use `Subir`/`Descer` (ou `u`/`d` no fallback) para deixar o
+  modelo mais rápido primeiro.
+- Descobrir com uma chave nova **salva a chave** se ainda não havia uma configurada.
+- Chave recusada mostra `chave invalida ou sem permissao ao listar modelos` e não
+  muda nada.
+- A chamada é `GET {upstream}/models?pageSize=1000` com header `x-goog-api-key`.
 
 ## Rotação de modelos
 
