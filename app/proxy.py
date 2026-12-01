@@ -579,6 +579,7 @@ async def stream_openai(
     concluido = False  # o Gemini confirmou o fim (finishReason) ou mandou [DONE]
     ids = ToolCallIds()
     falha: str | None = None
+    houve_conteudo = False
 
     yield _chunk(completion_id, created, model, {"role": "assistant", "content": ""})
     try:
@@ -606,10 +607,12 @@ async def stream_openai(
             text = _text_of(parts)
             if text:
                 delta["content"] = text
+                houve_conteudo = True
             calls = _tool_calls(parts, ids, signatures)
             if calls:
                 delta["tool_calls"] = calls
                 finish = "tool_calls"
+                houve_conteudo = True
             reason = candidate.get("finishReason")
             if reason:
                 concluido = True
@@ -634,6 +637,8 @@ async def stream_openai(
             log(motivo)
         yield _error_event(motivo)
     else:
+        if not houve_conteudo and finish == "length" and log:
+            log("resposta vazia: maxOutputTokens consumido pelo raciocinio; aumente max_tokens")
         yield _chunk(completion_id, created, model, {}, finish)
     yield "data: [DONE]\n\n"
 
@@ -971,11 +976,17 @@ def create_app(state: State) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        cooldown = {
+            m: int(t - time.monotonic())
+            for m, t in state.cooldown.items()
+            if t > time.monotonic()
+        }
         return {
             "status": "ok",
             "models": state.config.models,
             "retired": dict(state.retirados),
             "port": state.config.port,
+            "cooldown": cooldown,
         }
 
     @app.get("/v1/models")
@@ -1038,8 +1049,13 @@ def create_app(state: State) -> FastAPI:
         if not data.get("candidates"):
             log(f"{upstream.model} respondeu sem candidates")
             return _error_response(502, f"{upstream.model}: resposta sem candidates")
+        converted = to_openai_response(data, upstream.model, state.signatures)
+        escolha = converted["choices"][0]
+        msg = escolha["message"]
+        if not msg.get("content") and not msg.get("tool_calls") and escolha["finish_reason"] == "length":
+            log("resposta vazia: maxOutputTokens consumido pelo raciocinio; aumente max_tokens")
         return JSONResponse(
-            to_openai_response(data, upstream.model, state.signatures),
+            converted,
             headers={
                 "x-model-used": upstream.model,
                 **_signature_headers(upstream.signatures),

@@ -198,6 +198,47 @@ class StreamQueCai:
     """Resposta falsa que entrega algumas linhas e morre no meio."""
 
     status_code = 200
+
+def test_aviso_de_resposta_vazia_por_max_tokens(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream):
+        return httpx.Response(200, json={
+            "candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}]
+        })
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["m1"])
+    with TestClient(proxy.create_app(state)) as client:
+        post(client)
+    assert any("resposta vazia" in line for line in state.log.lines())
+
+def test_aviso_de_resposta_vazia_no_stream(monkeypatch):
+    sse = (
+        'data: {"candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    monkeypatch.setattr(proxy, "_generate", fake_stream(sse))
+    state = state_with(["m1"])
+    with TestClient(proxy.create_app(state)) as client:
+        post(client, stream=True)
+    assert any("resposta vazia" in line for line in state.log.lines())
+
+def test_health_mostra_cooldown_restante(monkeypatch):
+    cooldowns = {}
+    async def fake_generate(client, config, model, payload, stream):
+        if model == "m1": return quota_response("50")
+        return ok_response(model)
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["m1", "m2"])
+    with TestClient(proxy.create_app(state)) as client:
+        post(client)
+        resp = client.get("/health")
+        data = resp.json()
+        assert "m1" in data["cooldown"]
+        assert data["cooldown"]["m1"] > 0
+
+class StreamQueCai:
+    """Resposta falsa que entrega algumas linhas e morre no meio."""
+
+    status_code = 200
     headers: dict[str, str] = {}
 
     def __init__(self, linhas: list[str]) -> None:
