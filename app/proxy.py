@@ -799,6 +799,7 @@ async def call_gemini(
     last_error = "cota esgotada"
     indisponiveis: dict[str, str] = {}  # modelo -> motivo do 404 visto nesta chamada
     falha_upstream: tuple[int, str] | None = None  # (status, mensagem) de 5xx ou rede
+    falha_cliente: tuple[int, str] | None = None  # (status, mensagem) de 400 (nao 401/403/404)
 
     for attempt in range(1, attempts + 1):
         cota_esgotada = False
@@ -864,6 +865,21 @@ async def call_gemini(
                 )
                 continue
 
+            if response.status_code == 400:
+                # 400 (ex: thinking/tools nao suportados por um modelo heterogeneo):
+                # rotaciona para o proximo modelo em vez de matar a requisicao inteira,
+                # registrando o erro para que, se todos derem 400, o cliente receba o erro real.
+                # 401/403 continuam devolvendo na hora (chave invalida).
+                message = (
+                    _error_message(_json_or_none(response))
+                    or f"HTTP 400 de {model}"
+                )
+                emit(f"400 em {model}: {message}" + (" -> proximo modelo" if rotation else ""))
+                await _discard(response)
+                last_error = f"400 em {model}: {message}"
+                falha_cliente = (400, message)
+                continue
+
             if response.status_code >= 400:
                 message = (
                     _error_message(_json_or_none(response))
@@ -913,6 +929,12 @@ async def call_gemini(
         status, message = falha_upstream
         emit(f"falhou apos {attempts} tentativa(s): {message}")
         return Upstream(error=_error_response(status, message), signatures=assinaturas)
+
+    if falha_cliente is not None:
+        # Se todos os modelos derem 400, devolve 400 com a mensagem do ultimo
+        status, message = falha_cliente
+        emit(f"falhou apos {attempts} tentativa(s) com 400: {message}")
+        return Upstream(error=_error_response(status, message, "invalid_request_error"), signatures=assinaturas)
 
     emit(f"falhou apos {attempts} tentativa(s): {last_error}")
     hint = f" Aguarde {retry_after:.0f}s." if retry_after else ""

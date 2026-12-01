@@ -308,6 +308,43 @@ def test_erro_de_rede_nao_vira_429(monkeypatch):
     assert "Cota esgotada" not in resposta.text
 
 
+
+def test_400_de_um_modelo_rotaciona_para_o_proximo(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream):
+        if model == "m1":
+            return httpx.Response(
+                400,
+                json={"error": {"code": 400, "message": "thinking is not supported"}},
+            )
+        return ok_response(model)
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    with TestClient(proxy.create_app(state_with(["m1", "m2"]))) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 200
+    assert resposta.headers["x-model-used"] == "m2"
+    assert resposta.json()["choices"][0]["message"]["content"] == "ola de m2"
+
+
+def test_400_em_todos_os_modelos_devolve_400(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream):
+        return httpx.Response(
+            400,
+            json={"error": {"code": 400, "message": "thinking is not supported in this model"}},
+        )
+
+    async def fake_wait(seconds):
+        raise AssertionError("nao deve esperar no 400")
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    monkeypatch.setattr(proxy, "_wait", fake_wait)
+    with TestClient(proxy.create_app(state_with(["m1", "m2"], max_attempts=1))) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 400
+    assert "thinking is not supported in this model" in resposta.text
+
 def test_stream_com_erro_no_corpo_avisa_o_cliente(monkeypatch):
     # HTTP 200 com erro dentro do SSE: antes o cliente recebia resposta vazia e "stop".
     erro = {"error": {"code": 500, "message": "backend explodiu", "status": "INTERNAL"}}
