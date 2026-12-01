@@ -62,7 +62,7 @@ def post(client: TestClient, **extra):
 def test_troca_de_modelo_no_429(monkeypatch):
     chamadas: list[str] = []
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         chamadas.append(model)
         return quota_response() if model == "m1" else ok_response(model)
 
@@ -80,7 +80,7 @@ def test_troca_de_modelo_no_429(monkeypatch):
 def test_todos_os_modelos_esgotados_devolve_429(monkeypatch):
     chamadas: list[str] = []
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         chamadas.append(model)
         return quota_response()
 
@@ -101,7 +101,7 @@ def test_espera_usada_so_no_fallback_final(monkeypatch, segundos, espera):
     async def fake_wait(seconds):
         esperas.append(seconds)
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return quota_response(segundos)
 
     monkeypatch.setattr(proxy, "_wait", fake_wait)
@@ -119,7 +119,7 @@ def test_espera_usada_so_no_fallback_final(monkeypatch, segundos, espera):
 def test_modelo_unico_repete_com_espera(monkeypatch):
     chamadas: list[str] = []
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         chamadas.append(model)
         return quota_response() if len(chamadas) == 1 else ok_response(model)
 
@@ -139,7 +139,7 @@ def test_stream_traduzido_para_openai(monkeypatch):
         "data: [DONE]\n\n"
     )
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return httpx.Response(
             200, content=sse.encode(), headers={"content-type": "text/event-stream"}
         )
@@ -186,7 +186,7 @@ def linha_sse(payload: dict) -> str:
 def fake_stream(content: str):
     """_generate falso que devolve um SSE pronto."""
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return httpx.Response(
             200, content=content.encode(), headers={"content-type": "text/event-stream"}
         )
@@ -200,7 +200,7 @@ class StreamQueCai:
     status_code = 200
 
 def test_aviso_de_resposta_vazia_por_max_tokens(monkeypatch):
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return httpx.Response(200, json={
             "candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}]
         })
@@ -223,7 +223,7 @@ def test_aviso_de_resposta_vazia_no_stream(monkeypatch):
 
 def test_health_mostra_cooldown_restante(monkeypatch):
     cooldowns = {}
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         if model == "m1": return quota_response("50")
         return ok_response(model)
     monkeypatch.setattr(proxy, "_generate", fake_generate)
@@ -273,7 +273,7 @@ def tool_calls_de(resposta) -> list[dict]:
 
 
 def test_modelo_aposentado_404_rotaciona_para_o_proximo(monkeypatch):
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         if model == "morto":
             return httpx.Response(
                 404,
@@ -291,7 +291,7 @@ def test_modelo_aposentado_404_rotaciona_para_o_proximo(monkeypatch):
 
 
 def test_todos_os_modelos_indisponiveis_devolve_404(monkeypatch):
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return httpx.Response(
             404, json={"error": {"code": 404, "message": "no longer available to new users"}}
         )
@@ -307,7 +307,7 @@ def test_todos_os_modelos_indisponiveis_devolve_404(monkeypatch):
 
 
 def test_erro_503_transitorio_rotaciona_para_o_proximo(monkeypatch):
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         if model == "ocupado":
             return httpx.Response(
                 503,
@@ -324,7 +324,7 @@ def test_erro_503_transitorio_rotaciona_para_o_proximo(monkeypatch):
 
 
 def test_todos_503_devolve_o_erro_sem_esperar(monkeypatch):
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return httpx.Response(503, json={"error": {"code": 503, "message": "high demand"}})
 
     async def fake_wait(seconds):  # pragma: no cover - nao deve ser chamado
@@ -340,7 +340,7 @@ def test_todos_503_devolve_o_erro_sem_esperar(monkeypatch):
 
 
 def test_erro_de_rede_nao_vira_429(monkeypatch):
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         raise httpx.ConnectError("sem rede")
 
     monkeypatch.setattr(proxy, "_generate", fake_generate)
@@ -354,7 +354,7 @@ def test_erro_de_rede_nao_vira_429(monkeypatch):
 
 
 def test_400_de_um_modelo_rotaciona_para_o_proximo(monkeypatch):
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         if model == "m1":
             return httpx.Response(
                 400,
@@ -372,7 +372,7 @@ def test_400_de_um_modelo_rotaciona_para_o_proximo(monkeypatch):
 
 
 def test_400_em_todos_os_modelos_devolve_400(monkeypatch):
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return httpx.Response(
             400,
             json={"error": {"code": 400, "message": "thinking is not supported in this model"}},
@@ -415,7 +415,7 @@ def test_prompt_bloqueado_no_stream_avisa(monkeypatch):
 def test_stream_que_cai_no_meio_avisa_o_cliente(monkeypatch):
     linhas = [linha_sse({"candidates": [{"content": {"parts": [{"text": "meio"}]}}]}).strip()]
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return StreamQueCai(linhas)
 
     monkeypatch.setattr(proxy, "_generate", fake_generate)
@@ -439,7 +439,7 @@ def test_stream_truncado_nao_finge_que_terminou(monkeypatch):
 
 
 def test_resposta_sem_candidates_vira_erro(monkeypatch):
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return httpx.Response(200, json={"promptFeedback": {"blockReason": "SAFETY"}})
 
     monkeypatch.setattr(proxy, "_generate", fake_generate)
@@ -529,7 +529,7 @@ def test_stream_guarda_thought_signature_por_tool_call_id(monkeypatch):
 def test_assinatura_reinjetada_no_request_seguinte(monkeypatch):
     payloads: list[dict] = []
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         payloads.append(payload)
         if len(payloads) == 1:
             return httpx.Response(
@@ -617,7 +617,7 @@ def test_429_em_stream_usa_retry_delay_do_corpo(monkeypatch):
     async def fake_wait(seconds):
         esperas.append(seconds)
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return quota_sem_header("9s")
 
     monkeypatch.setattr(proxy, "_wait", fake_wait)
@@ -634,7 +634,7 @@ def test_429_em_stream_usa_retry_delay_do_corpo(monkeypatch):
 def test_ultimo_retry_delay_vale_para_o_cliente(monkeypatch):
     atrasos = {"m1": "9s", "m2": "3s"}
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return quota_sem_header(atrasos[model])
 
     async def fake_wait(seconds):
@@ -653,7 +653,7 @@ def test_ultimo_retry_delay_vale_para_o_cliente(monkeypatch):
 def test_modelo_aposentado_sai_da_rotacao(monkeypatch):
     chamadas: list[str] = []
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         chamadas.append(model)
         if model == "morto":
             return httpx.Response(
@@ -680,7 +680,7 @@ def test_modelo_aposentado_sai_da_rotacao(monkeypatch):
 def test_todos_retirados_responde_404_sem_chamar_o_gemini(monkeypatch):
     chamadas: list[str] = []
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         chamadas.append(model)
         return httpx.Response(404, json={"error": {"code": 404, "message": f"{model} morreu"}})
 
@@ -702,7 +702,7 @@ def test_modelo_unico_espera_so_o_restante_do_cooldown(monkeypatch):
     async def fake_wait(seconds):
         esperas.append(seconds)
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return ok_response(model)
 
     monkeypatch.setattr(proxy, "_wait", fake_wait)
@@ -721,7 +721,7 @@ def test_cota_diaria_nao_segura_a_requisicao(monkeypatch):
     async def fake_wait(seconds):  # pragma: no cover - nao deve dormir
         raise AssertionError(f"nao podia esperar {seconds}s")
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return quota_sem_header("58578s")  # ~16h: cota diaria esgotada
 
     monkeypatch.setattr(proxy, "_wait", fake_wait)
@@ -737,7 +737,7 @@ def test_cota_diaria_nao_segura_a_requisicao(monkeypatch):
 
 
 def test_log_leva_id_do_request(monkeypatch):
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return ok_response(model)
 
     monkeypatch.setattr(proxy, "_generate", fake_generate)
@@ -759,7 +759,7 @@ def test_requests_concorrentes_compartilham_estado(monkeypatch):
 
     chamadas: list[str] = []
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         chamadas.append(model)
         if model == "m1":
             return quota_response()
@@ -793,7 +793,7 @@ def test_teto_de_espera_total_por_requisicao(monkeypatch):
     async def fake_wait(seconds):
         esperas.append(seconds)
 
-    async def fake_generate(client, config, model, payload, stream):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
         return quota_sem_header("90s")
 
     monkeypatch.setattr(proxy, "_wait", fake_wait)
@@ -806,4 +806,129 @@ def test_teto_de_espera_total_por_requisicao(monkeypatch):
     assert sum(esperas) <= proxy.MAX_TOTAL_WAIT
     assert resposta.headers["retry-after"] == "90"
 
+
+def test_429_na_chave_1_atende_pela_chave_2(monkeypatch):
+    chamadas: list[tuple[str, str | None]] = []
+
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
+        chamadas.append((model, api_key))
+        if api_key == "chave-1":
+            return quota_response()
+        return ok_response(model)
+
+    async def fake_wait(seconds):
+        raise AssertionError("nao deve esperar se a chave-2 atendeu")
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    monkeypatch.setattr(proxy, "_wait", fake_wait)
+    config = Config(models=["m1"], api_keys=["chave-1", "chave-2"], api_key="")
+    state = proxy.new_state(config)
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 200
+    assert ("m1", "chave-1") in chamadas
+    assert ("m1", "chave-2") in chamadas
+    assert resposta.json()["choices"][0]["message"]["content"] == "ola de m1"
+
+
+def test_todas_as_chaves_401(monkeypatch):
+    chamadas: list[str] = []
+
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
+        chamadas.append(api_key or "")
+        return httpx.Response(401, json={"error": {"code": 401, "message": "invalid api key"}})
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    config = Config(models=["m1"], api_keys=["chave-1", "chave-2"], api_key="")
+    state = proxy.new_state(config)
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 401
+    assert "invalid api key" in resposta.text
+
+
+def test_401_descarta_a_chave_e_usa_a_proxima(monkeypatch):
+    chamadas: list[str] = []
+
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
+        chamadas.append(api_key or "")
+        if api_key == "chave-1":
+            return httpx.Response(
+                401, json={"error": {"code": 401, "message": "Chave 1 recusada"}}
+            )
+        return ok_response(model)
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    config = Config(models=["m1"], api_keys=["chave-1", "chave-2"], api_key="")
+    state = proxy.new_state(config)
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 200
+    assert chamadas == ["chave-1", "chave-2"]
+    assert "chave-1" in state.chaves_invalidas
+    assert "chave-2" not in state.chaves_invalidas
+
+
+def test_todas_as_chaves_invalidas_devolve_401(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
+        return httpx.Response(
+            403, json={"error": {"code": 403, "message": "chave bloqueada"}}
+        )
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    config = Config(models=["m1", "m2"], api_keys=["chave-1", "chave-2"], api_key="")
+    state = proxy.new_state(config)
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 401
+    assert "chave bloqueada" in resposta.text
+    assert state.chaves_invalidas == {"chave-1", "chave-2"}
+
+
+def test_cooldown_por_modelo_e_chave(monkeypatch):
+    chamadas: list[tuple[str, str]] = []
+
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
+        chamadas.append((model, api_key or ""))
+        if model == "m1":
+            return quota_response("30")
+        return ok_response(model)
+
+    async def fake_wait(seconds):  # pragma: no cover - nao deve dormir
+        raise AssertionError(f"nao podia esperar {seconds}s")
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    monkeypatch.setattr(proxy, "_wait", fake_wait)
+    config = Config(models=["m1", "m2"], api_keys=["chave-1", "chave-2"], api_key="")
+    state = proxy.new_state(config)
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 200
+    # (m1, chave-1) em cooldown nao segura (m2, chave-1)
+    assert ("m2", "chave-1") in chamadas
+    assert ("m1", "chave-1") in state.key_cooldown
+    assert ("m2", "chave-1") not in state.key_cooldown
+
+
+def test_health_mascara_as_chaves(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream, api_key=None):
+        return ok_response(model)
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    config = Config(
+        models=["m1"], api_keys=["chave-secreta-1", "chave-secreta-2"], api_key=""
+    )
+    state = proxy.new_state(config)
+    with TestClient(proxy.create_app(state)) as client:
+        data = client.get("/health").json()
+
+    texto = json.dumps(data)
+    assert "chave-secreta-1" not in texto
+    assert "chave-secreta-2" not in texto
+    assert data["keys"] == ["chave-...a-1", "chave-...a-2"]
 

@@ -16,5 +16,9 @@ max_attempts = 2
 # Opcional: a TUI salva aqui. Vazio = usa GEMINI_API_KEY
 api_key = ""
 
+# Opcional: varias chaves (rotacao em 429/401). Vazio = usa api_key/GEMINI_API_KEY.
+# Tambem aceita a variavel de ambiente GEMINI_API_KEYS="chave-1,chave-2".
+api_keys = []
+
 # Endpoint do Gemini
 upstream = "https://generativelanguage.googleapis.com/v1beta"

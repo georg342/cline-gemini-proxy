@@ -712,6 +712,46 @@ async def _wait(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
+def _tem_cooldown_por_chave(state: "State", model: str) -> bool:
+    """True se este modelo ja tem cooldown registrado por chave."""
+    return any(m == model for (m, _) in state.key_cooldown)
+
+
+def _chaves_livres(state: "State", model: str, chaves: list[str], agora: float) -> list[str]:
+    """Chaves que podem ser tentadas agora neste modelo.
+
+    Cooldown de modelo (`state.cooldown`) vale para o modelo inteiro quando nao
+    ha registro por chave (ex.: estado que veio de um 429 antigo ou de um
+    restart). Com cooldown por chave (`state.key_cooldown`), cada chave cai
+    sozinha e as outras continuam valendo.
+    """
+    if state.cooldown.get(model, 0.0) > agora and not _tem_cooldown_por_chave(state, model):
+        return []
+    return [
+        chave
+        for chave in chaves
+        if chave not in state.chaves_invalidas
+        and state.key_cooldown.get((model, chave), 0.0) <= agora
+    ]
+
+
+def _liberacao(state: "State", model: str, chaves: list[str], agora: float) -> float:
+    """Instante em que este modelo volta a ter pelo menos uma chave utilizavel."""
+    if not _tem_cooldown_por_chave(state, model):
+        return max(state.cooldown.get(model, 0.0), agora)
+    candidatos = [
+        max(state.key_cooldown.get((model, chave), 0.0), agora)
+        for chave in chaves
+        if chave not in state.chaves_invalidas
+    ]
+    return min(candidatos) if candidatos else agora
+
+
+def _rotulos(chaves: list[str]) -> dict[str, str]:
+    """Apelido publico de cada chave: posicao na lista, nunca o valor."""
+    return {chave: f"#{i}" for i, chave in enumerate(chaves, 1)}
+
+
 def _json_or_none(response: httpx.Response) -> dict[str, Any] | None:
     try:
         data = response.json()
@@ -790,10 +830,11 @@ async def call_gemini(
         assinaturas[origem] = assinaturas.get(origem, 0) + 1
 
     payload = to_gemini_payload(body, state.signatures, _conta)
+    chaves = config.resolved_api_keys()
     client = state.client
     if client is None:  # pragma: no cover - so acontece sem lifespan
         return Upstream(error=_error_response(500, "cliente HTTP nao inicializado"))
-    if not config.resolved_api_key():
+    if not chaves:
         return Upstream(
             error=_error_response(
                 401, "Defina GEMINI_API_KEY ou informe a chave na TUI", "invalid_api_key"
@@ -806,10 +847,22 @@ async def call_gemini(
             + ", ".join(f"{origem}={qtd}" for origem, qtd in sorted(assinaturas.items()))
         )
 
+    rotulos = _rotulos(chaves)
+    if all(chave in state.chaves_invalidas for chave in chaves):
+        return Upstream(
+            error=_error_response(
+                401,
+                "Todas as chaves configuradas foram recusadas pelo Gemini",
+                "invalid_api_key",
+            ),
+            signatures=assinaturas,
+        )
+
     attempts = max(config.max_attempts, 1)
     rotation = len(models) > 1
     fallback_wait = max(config.retry_wait, 0.0)
     retry_after: float | None = None
+    retry_after_final: float | None = None
     last_error = "cota esgotada"
     indisponiveis: dict[str, str] = {}  # modelo -> motivo do 404 visto nesta chamada
     falha_upstream: tuple[int, str] | None = None  # (status, mensagem) de 5xx ou rede
@@ -822,98 +875,108 @@ async def call_gemini(
             if model in state.retirados or model in indisponiveis:
                 # ja foi dado como aposentado: nao volta para a rotacao
                 continue
-            now = time.monotonic()
-            ready_at = state.cooldown.get(model, 0.0)
-            if ready_at > now:
-                # Em cooldown conta como "sem cota": se a lista toda estiver
-                # assim, esperamos so o que falta para o primeiro liberar.
+            agora = time.monotonic()
+            livres = _chaves_livres(state, model, chaves, agora)
+            if not livres:
+                # Nenhuma chave deste modelo serve agora: o modelo inteiro esta
+                # sem cota, ou todas as chaves dele estao em cooldown. Outro
+                # modelo da lista pode atender; se nenhum atender, a espera no
+                # fim da rodada resolve.
                 cota_esgotada = True
-                emit(f"pula {model}: cota esgotada por mais {ready_at - now:.0f}s")
+                falta = _liberacao(state, model, chaves, agora) - agora
+                emit(f"pula {model}: sem chave livre por mais {falta:.0f}s")
                 continue
-            emit(f"tentativa {attempt}/{attempts} modelo {model}")
-            try:
-                response = await _generate(client, config, model, payload, stream)
-            except httpx.HTTPError as exc:
-                emit(f"erro de rede em {model}: {exc}")
-                last_error = f"erro de rede em {model}: {exc}"
-                falha_upstream = (502, last_error)
-                continue
+            for chave in livres:
+                emit(f"tentativa {attempt}/{attempts} modelo {model} chave {rotulos[chave]}")
+                try:
+                    response = await _generate(client, config, model, payload, stream, api_key=chave)
+                except httpx.HTTPError as exc:
+                    emit(f"erro de rede em {model} com chave {rotulos[chave]}: {exc}")
+                    last_error = f"erro de rede em {model}: {exc}"
+                    falha_upstream = (502, last_error)
+                    continue
 
-            if response.status_code == 429:
-                cota_esgotada = True
-                # 429 nao e stream: o corpo e um JSON finito com o RetryInfo.
-                # Ler antes de descartar e o unico jeito de aproveitar o atraso
-                # que o Google pede (o header retry-after quase nunca vem).
-                await _discard(response)
-                delay = _retry_after(response, _json_or_none(response))
-                if delay is not None:
-                    retry_after = delay  # vale o ultimo pedido, nao o maior
-                state.cooldown[model] = time.monotonic() + (delay or fallback_wait)
-                emit(
-                    f"429 em {model}"
-                    + (f" (retry-after {delay:.0f}s)" if delay else "")
-                    + (" -> proximo modelo" if rotation else "")
-                )
-                last_error = f"429 em {model}"
-                continue
+                if response.status_code == 429:
+                    cota_esgotada = True
+                    await _discard(response)
+                    delay = _retry_after(response, _json_or_none(response))
+                    if delay is not None:
+                        retry_after = delay
+                    vencimento = time.monotonic() + (delay or fallback_wait)
+                    state.key_cooldown[(model, chave)] = vencimento
+                    # cooldown de modelo continua existindo para /health e para
+                    # quem vem de estado antigo; com registro por chave, quem
+                    # manda e o cooldown da chave.
+                    state.cooldown[model] = vencimento
+                    emit(
+                        f"429 em {model} com chave {rotulos[chave]}"
+                        + (f" (retry-after {delay:.0f}s)" if delay else "")
+                        + (" -> proxima chave/modelo" if (len(chaves) > 1 or rotation) else "")
+                    )
+                    last_error = f"429 em {model}"
+                    continue
 
-            if response.status_code == 404:
-                # modelo aposentado ou fora da conta: repetir nunca ajuda, entao
-                # ele sai da rotacao ate o proxy reiniciar.
-                message = _error_message(_json_or_none(response)) or f"HTTP 404 de {model}"
-                await _discard(response)
-                indisponiveis[model] = message
-                state.retirados[model] = message
-                last_error = f"404 em {model}: {message}"
-                emit(f"404 em {model}: {message} -> retirado da rotacao")
-                continue
+                if response.status_code in (401, 403):
+                    message = _error_message(_json_or_none(response)) or f"HTTP {response.status_code}"
+                    await _discard(response)
+                    state.chaves_invalidas.add(chave)
+                    emit(f"{response.status_code} na chave {rotulos[chave]} -> chave marcada como invalida")
+                    if all(c in state.chaves_invalidas for c in chaves):
+                        return Upstream(error=_error_response(401, message, "invalid_api_key"), signatures=assinaturas)
+                    last_error = f"chave invalida: {message}"
+                    continue
 
-            if response.status_code >= 500:
-                # erro transitorio do Gemini (503 high demand, 500): proximo modelo
-                message = _error_message(_json_or_none(response)) or f"HTTP {response.status_code}"
-                await _discard(response)
-                last_error = f"{response.status_code} em {model}: {message}"
-                falha_upstream = (response.status_code, f"{model}: {message}")
-                emit(
-                    f"erro {response.status_code} em {model}: {message}"
-                    + (" -> proximo modelo" if rotation else "")
-                )
-                continue
+                if response.status_code == 404:
+                    message = _error_message(_json_or_none(response)) or f"HTTP 404 de {model}"
+                    await _discard(response)
+                    indisponiveis[model] = message
+                    state.retirados[model] = message
+                    last_error = f"404 em {model}: {message}"
+                    emit(f"404 em {model}: {message} -> retirado da rotacao")
+                    break  # sai do laco de chaves para este modelo
 
-            if response.status_code == 400:
-                # 400 (ex: thinking/tools nao suportados por um modelo heterogeneo):
-                # rotaciona para o proximo modelo em vez de matar a requisicao inteira,
-                # registrando o erro para que, se todos derem 400, o cliente receba o erro real.
-                # 401/403 continuam devolvendo na hora (chave invalida).
-                message = (
-                    _error_message(_json_or_none(response))
-                    or f"HTTP 400 de {model}"
-                )
-                emit(f"400 em {model}: {message}" + (" -> proximo modelo" if rotation else ""))
-                await _discard(response)
-                last_error = f"400 em {model}: {message}"
-                falha_cliente = (400, message)
-                continue
+                if response.status_code >= 500:
+                    message = _error_message(_json_or_none(response)) or f"HTTP {response.status_code}"
+                    await _discard(response)
+                    last_error = f"{response.status_code} em {model}: {message}"
+                    falha_upstream = (response.status_code, f"{model}: {message}")
+                    emit(
+                        f"erro {response.status_code} em {model}: {message}"
+                        + (" -> proximo" if (len(chaves) > 1 or rotation) else "")
+                    )
+                    continue
 
-            if response.status_code >= 400:
-                message = (
-                    _error_message(_json_or_none(response))
-                    or f"HTTP {response.status_code} de {model}"
-                )
-                emit(f"erro {response.status_code} em {model}: {message}")
-                await _discard(response)
-                return Upstream(
-                    error=_error_response(response.status_code, message), signatures=assinaturas
-                )
+                if response.status_code == 400:
+                    message = (
+                        _error_message(_json_or_none(response))
+                        or f"HTTP 400 de {model}"
+                    )
+                    emit(f"400 em {model}: {message}" + (" -> proximo" if (len(chaves) > 1 or rotation) else ""))
+                    await _discard(response)
+                    last_error = f"400 em {model}: {message}"
+                    falha_cliente = (400, message)
+                    continue
 
-            emit(f"ok {model}")
-            return Upstream(model=model, response=response, signatures=assinaturas)
+                if response.status_code >= 400:
+                    message = (
+                        _error_message(_json_or_none(response))
+                        or f"HTTP {response.status_code} de {model}"
+                    )
+                    emit(f"erro {response.status_code} em {model}: {message}")
+                    await _discard(response)
+                    return Upstream(
+                        error=_error_response(response.status_code, message), signatures=assinaturas
+                    )
+
+                emit(f"ok {model} com chave {rotulos[chave]}")
+                return Upstream(model=model, response=response, signatures=assinaturas)
 
         vivos = [m for m in models if m not in state.retirados and m not in indisponiveis]
         if attempt >= attempts or not cota_esgotada or not vivos:
             break
         now = time.monotonic()
-        restante = max(min(state.cooldown.get(m, now) - now for m in vivos), 0.0)
+        countdown = min(_liberacao(state, m, chaves, now) - now for m in vivos)
+        restante = max(countdown, 0.0)
         wait = retry_after if retry_after is not None else (restante or fallback_wait)
         if wait > MAX_WAIT or (total_wait + wait) > MAX_TOTAL_WAIT:
             # cota diaria (retryDelay de horas) ou teto total ultrapassado
@@ -922,8 +985,11 @@ async def call_gemini(
         emit(f"todos os modelos esgotados ({', '.join(vivos)}); aguardando {wait:.0f}s")
         await _wait(wait)
         total_wait += wait
+        retry_after_final = retry_after
         for model in vivos:  # libera o cooldown depois da espera
             state.cooldown.pop(model, None)
+            for chave in chaves:
+                state.key_cooldown.pop((model, chave), None)
         retry_after = None
 
     mortos = {m: indisponiveis.get(m) or state.retirados.get(m) for m in models}
@@ -953,10 +1019,11 @@ async def call_gemini(
         return Upstream(error=_error_response(status, message, "invalid_request_error"), signatures=assinaturas)
 
     emit(f"falhou apos {attempts} tentativa(s): {last_error}")
-    hint = f" Aguarde {retry_after:.0f}s." if retry_after else ""
+    final_retry = retry_after if retry_after is not None else retry_after_final
+    hint = f" Aguarde {final_retry:.0f}s." if final_retry else ""
     error = _error_response(429, f"Cota esgotada em todos os modelos.{hint}", "rate_limit")
-    if retry_after:
-        error.headers["retry-after"] = str(int(retry_after))
+    if final_retry:
+        error.headers["retry-after"] = str(int(final_retry))
     return Upstream(error=error, signatures=assinaturas)
 
 

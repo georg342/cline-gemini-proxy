@@ -146,6 +146,7 @@ port = 8787
 retry_wait = 65.0
 max_attempts = 2
 api_key = ""
+api_keys = []
 upstream = "https://generativelanguage.googleapis.com/v1beta"
 ```
 
@@ -161,6 +162,29 @@ upstream = "https://generativelanguage.googleapis.com/v1beta"
 - **Um modelo só?** Funciona igual: o modelo entra em cooldown e a próxima requisição
   espera apenas o que falta para ele liberar (não um `retry_wait` inteiro).
 - **`api_key`** vazio usa `GEMINI_API_KEY` (do shell ou do `.env`).
+
+### Várias chaves (multi-chave)
+
+Para rodar com mais de uma chave do Gemini, liste todas em `api_keys`:
+
+```toml
+api_keys = ["chave-da-conta-1", "chave-da-conta-2"]
+```
+
+Ou no shell, separadas por vírgula: `GEMINI_API_KEYS="chave-1,chave-2"`.
+
+Ordem de leitura: `api_keys` do `config.toml`, depois `GEMINI_API_KEYS`, depois
+`api_key`, depois `GEMINI_API_KEY`. Duplicadas são descartadas.
+
+Como o proxy usa:
+
+1. **429 em uma chave** → aquela chave sai por `retryDelay` segundos para aquele modelo
+   e a **próxima chave** é tentada na mesma requisição, sem dormir.
+2. **401/403 em uma chave** → a chave é marcada como inválida até o proxy reiniciar.
+   Se todas as chaves forem recusadas, o cliente recebe **401** com a mensagem do Gemini.
+3. **404 / 400 / 5xx** → mesmo comportamento de antes, independente da chave.
+4. O log identifica a chave por **posição** (`chave #1`, `chave #2`), nunca pelo valor.
+5. `/health` mostra `keys_cooldown` com a chave mascarada e `keys` só com prefixo/sufixo.
 
 ### Como o proxy decide (por requisição)
 
