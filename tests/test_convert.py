@@ -55,6 +55,79 @@ def test_payload_converte_tool_calls():
     assert payload["generationConfig"]["maxOutputTokens"] == 100
 
 
+def test_schema_remove_chaves_recusadas_pelo_gemini():
+    body = {
+        "messages": [{"role": "user", "content": "oi"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "le",
+                    "parameters": {
+                        "$schema": "http://json-schema.org/draft-07/schema#",
+                        "type": "object",
+                        "properties": {
+                            "start_line": {
+                                "type": "integer",
+                                "exclusiveMinimum": 0,
+                                "default": 1,
+                            },
+                            "mode": {"const": "fast"},
+                            "limit": {"type": "integer", "exclusiveMaximum": 500},
+                        },
+                        "required": ["start_line"],
+                        "additionalProperties": False,
+                    },
+                },
+            }
+        ],
+    }
+
+    params = proxy.to_gemini_payload(body)["tools"][0]["functionDeclarations"][0][
+        "parameters"
+    ]
+
+    assert "$schema" not in params
+    assert "additionalProperties" not in params
+    assert params["properties"]["start_line"] == {"type": "integer", "default": 1}
+    assert params["properties"]["limit"] == {"type": "integer"}
+    # `const` virou `enum`, que o Gemini aceita
+    assert params["properties"]["mode"] == {"enum": ["fast"]}
+    assert params["required"] == ["start_line"]
+
+
+def test_schema_required_so_com_propriedades_definidas():
+    body = {
+        "messages": [{"role": "user", "content": "oi"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path", "$ref-sumiu"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "sem_props",
+                    "parameters": {"type": "object", "required": ["x"]},
+                },
+            },
+        ],
+    }
+
+    decls = proxy.to_gemini_payload(body)["tools"][0]["functionDeclarations"]
+
+    assert decls[0]["parameters"]["required"] == ["path"]
+    assert "required" not in decls[1]["parameters"]
+
+
 def test_resposta_converte_function_call():
     data = {
         "responseId": "abc",
@@ -83,6 +156,160 @@ def test_resposta_converte_function_call():
     assert chamada["function"]["arguments"] == '{"path": "."}'
     assert "index" not in chamada  # `index` so existe no delta de streaming
     assert converted["usage"]["total_tokens"] == 3
+
+
+def test_thought_signature_volta_ao_gemini_pelo_tool_call_id():
+    assinatura = "CgsIBRgBKiQKInNpZy1vcGFjYS1kby1nZW1pbmk"
+    data = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "functionCall": {"name": "list_files", "args": {"path": "."}},
+                            "thoughtSignature": assinatura,
+                        }
+                    ]
+                },
+                "finishReason": "STOP",
+            }
+        ]
+    }
+    cache = proxy.ThoughtSignatureCache()
+
+    converted = proxy.to_openai_response(data, "gemini-3-flash-preview", cache)
+    chamada = converted["choices"][0]["message"]["tool_calls"][0]
+
+    assert chamada["extra_content"]["google"]["thought_signature"] == assinatura
+    assert cache.obter(chamada["id"]) == assinatura
+
+    # O Cline devolve a chamada sem o campo extra: so o id sobrevive.
+    body = {
+        "messages": [
+            {"role": "user", "content": "lista arquivos"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": chamada["id"],
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": '{"path": "."}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": chamada["id"], "content": "README.md"},
+        ]
+    }
+
+    part = proxy.to_gemini_payload(body, cache)["contents"][1]["parts"][0]
+
+    assert part["thoughtSignature"] == assinatura
+
+
+def test_assinatura_desconhecida_cai_no_bypass_oficial():
+    body = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_de_outro_processo",
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": "{}"},
+                    }
+                ],
+            }
+        ]
+    }
+
+    part = proxy.to_gemini_payload(body, proxy.ThoughtSignatureCache())["contents"][0]["parts"][0]
+
+    # Cache vazio (proxy reiniciado) nao pode virar 400: usa o bypass do Google.
+    assert part["thoughtSignature"] == proxy.SKIP_SIG == "skip_thought_signature_validator"
+
+
+def test_cache_descarta_assinaturas_antigas():
+    cache = proxy.ThoughtSignatureCache(limite=2)
+
+    for indice in range(3):
+        cache.guardar(f"call_{indice}", f"sig_{indice}")
+
+    assert cache.obter("call_0") is None
+    assert cache.obter("call_1") == "sig_1"
+    assert cache.obter("call_2") == "sig_2"
+    assert cache.obter(None) is None
+
+
+def test_esforco_de_raciocinio_vira_thinking_config():
+    body = {"messages": [{"role": "user", "content": "oi"}], "reasoning_effort": "high"}
+
+    generation = proxy.to_gemini_payload(body)["generationConfig"]
+
+    assert generation["thinkingConfig"] == {"thinkingBudget": proxy.THINKING_BUDGETS["high"]}
+
+
+def test_reasoning_do_cline_vira_thinking_config():
+    body = {
+        "messages": [{"role": "user", "content": "oi"}],
+        "reasoning": {"enabled": True, "effort": "low"},
+    }
+
+    generation = proxy.to_gemini_payload(body)["generationConfig"]
+
+    assert generation["thinkingConfig"] == {"thinkingBudget": 2048}
+
+
+def test_reasoning_desligado_nao_manda_thinking_config():
+    # desligar thinking pode ser recusado por modelo: e melhor nao mandar nada
+    body = {
+        "messages": [{"role": "user", "content": "oi"}],
+        "reasoning": {"enabled": False},
+    }
+
+    payload = proxy.to_gemini_payload(body)
+
+    assert "thinkingConfig" not in payload.get("generationConfig", {})
+
+
+def test_origem_da_assinatura_e_reportada():
+    cache = proxy.ThoughtSignatureCache()
+    cache.guardar("call_conhecido", "sig-do-cache")
+    origens: list[str] = []
+
+    def chamada(call_id: str, extra: dict | None = None) -> dict:
+        call = {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": "list_files", "arguments": "{}"},
+        }
+        if extra:
+            call["extra_content"] = extra
+        return call
+
+    body = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    chamada("call_conhecido"),
+                    chamada("call_sumiu"),
+                    chamada("call_x", {"google": {"thought_signature": "sig-do-cliente"}}),
+                ],
+            }
+        ]
+    }
+
+    parts = proxy.to_gemini_payload(body, cache, origens.append)["contents"][0]["parts"]
+
+    assert origens == ["cache", "bypass", "cliente"]
+    assert [part["thoughtSignature"] for part in parts] == [
+        "sig-do-cache",
+        proxy.SKIP_SIG,
+        "sig-do-cliente",
+    ]
 
 
 def test_config_roundtrip(tmp_path):

@@ -11,7 +11,7 @@ import json
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
@@ -37,9 +37,58 @@ FINISH_REASONS = {
 
 TOOL_CHOICES = {"auto": "AUTO", "none": "NONE", "required": "ANY"}
 
+# Orcamento de "thinking" para cada esforco pedido no formato OpenAI. Valores
+# conservadores: cabem no limite do 2.5-flash (24576) e do 2.5-pro (32768).
+THINKING_BUDGETS = {
+    "minimal": 1024,
+    "low": 2048,
+    "medium": 8192,
+    "high": 16384,
+    "xhigh": 24576,
+}
+
 # Sem nenhum dado do Gemini por esse tempo o stream e dado como morto e o
 # cliente recebe um erro, em vez de ficar esperando o timeout global de 900s.
 STREAM_READ_TIMEOUT = 180.0
+
+# Teto para a espera entre rodadas. O Google as vezes responde 429 com
+# retryDelay de horas (cota diaria esgotada): segurar a requisicao dormindo
+# tudo isso e pior do que devolver 429 com o `retry-after` na mao do cliente.
+MAX_WAIT = 120.0
+
+# Bypass oficial do Google quando o cliente nao preservou a thought_signature
+# real. Ver https://ai.google.dev/gemini-api/docs/thought-signatures
+SKIP_SIG = "skip_thought_signature_validator"
+
+
+@dataclass
+class ThoughtSignatureCache:
+    """thoughtSignature por tool_call_id.
+
+    O formato OpenAI nao tem campo para a assinatura de pensamento do Gemini e
+    o Cline descarta o que nao conhece quando devolve a mensagem do assistant.
+    Guardamos a assinatura aqui, indexada pelo id do tool_call que o proprio
+    proxy gerou, e reinjetamos quando a chamada volta no historico.
+    """
+
+    limite: int = 512
+    _itens: OrderedDict[str, str] = field(default_factory=OrderedDict)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def guardar(self, call_id: Any, signature: Any) -> None:
+        """Associa a assinatura ao id; ids velhos sao descartados (memoria limitada)."""
+        if not call_id or not isinstance(signature, str) or not signature:
+            return
+        chave = str(call_id)
+        with self._lock:
+            self._itens[chave] = signature
+            self._itens.move_to_end(chave)
+            while len(self._itens) > self.limite:
+                self._itens.popitem(last=False)
+
+    def obter(self, call_id: Any) -> str | None:
+        with self._lock:
+            return self._itens.get(str(call_id)) if call_id else None
 
 
 class LogBus:
@@ -82,6 +131,9 @@ class State:
     config: Config
     log: LogBus = field(default_factory=LogBus)
     cooldown: dict[str, float] = field(default_factory=dict)
+    signatures: ThoughtSignatureCache = field(default_factory=ThoughtSignatureCache)
+    # modelo -> motivo do 404. Retirado continua retirado ate reiniciar o proxy.
+    retirados: dict[str, str] = field(default_factory=dict)
     client: httpx.AsyncClient | None = None
 
 
@@ -96,14 +148,72 @@ def new_state(config: Config | None = None) -> State:
 # --------------------------------------------------------------------------- #
 
 
+# Chaves que o Schema proto do Gemini nao conhece: ele responde 400
+# ("Unknown name ... Cannot find field") em vez de ignorar.
+GEMINI_UNSUPPORTED_SCHEMA_KEYS = {
+    "$schema",
+    "$id",
+    "$ref",
+    "$defs",
+    "$comment",
+    "$anchor",
+    "$dynamicRef",
+    "$dynamicAnchor",
+    "additionalProperties",
+    "strict",
+    "title",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "const",
+    "examples",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas",
+    "propertyNames",
+    "patternProperties",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "if",
+    "then",
+    "else",
+    "not",
+    "contentEncoding",
+    "contentMediaType",
+    "contentSchema",
+    "discriminator",
+    "xml",
+    "externalDocs",
+    "uniqueItems",
+}
+
+
 def _clean_schema(schema: Any) -> Any:
     """Remove chaves que o Gemini recusa no schema de function calling."""
     if isinstance(schema, dict):
-        return {
+        clean = {
             key: _clean_schema(value)
             for key, value in schema.items()
-            if key not in {"$schema", "additionalProperties", "strict", "$id", "title"}
+            if key not in GEMINI_UNSUPPORTED_SCHEMA_KEYS
         }
+        # `const` nao existe no Gemini; `enum` de um valor diz o mesmo.
+        if "const" in schema and "enum" not in clean:
+            clean["enum"] = [schema["const"]]
+        # Gemini recusa 400 se `required` citar nome fora de `properties`.
+        if isinstance(clean.get("required"), list):
+            props = clean.get("properties")
+            if isinstance(props, dict):
+                filtered = [name for name in clean["required"] if name in props]
+            else:
+                filtered = []
+            if filtered:
+                clean["required"] = filtered
+            else:
+                clean.pop("required")
+        return clean
     if isinstance(schema, list):
         return [_clean_schema(item) for item in schema]
     return schema
@@ -162,8 +272,44 @@ def _to_tool_config(choice: Any) -> dict[str, Any] | None:
     return {"functionCallingConfig": function_config}
 
 
-def to_gemini_payload(body: dict[str, Any]) -> dict[str, Any]:
-    """Converte um request chat.completions do OpenAI no payload do Gemini."""
+def _thinking_config(body: dict[str, Any]) -> dict[str, Any] | None:
+    """Traduz o esforco de raciocinio do cliente no `thinkingConfig` do Gemini.
+
+    Aceita `reasoning_effort` ("minimal".."xhigh"), `thinking_budget` numerico e
+    `reasoning: {"effort": ...}` (formato que o Cline manda). `enabled: false`
+    NAO vira `thinkingBudget: 0`: desligar thinking e recusado por alguns
+    modelos, e o padrao do Gemini ja e responder sem gastar com isso.
+    """
+    budget = body.get("thinking_budget")
+    if isinstance(budget, (int, float)) and budget >= 0:
+        return {"thinkingBudget": int(budget)}
+    esforco = body.get("reasoning_effort")
+    reasoning = body.get("reasoning")
+    if isinstance(reasoning, dict):
+        budget = reasoning.get("budget_tokens") or reasoning.get("max_tokens")
+        if isinstance(budget, (int, float)) and budget >= 0:
+            return {"thinkingBudget": int(budget)}
+        if reasoning.get("effort"):
+            esforco = reasoning["effort"]
+    if isinstance(esforco, str):
+        escolhido = THINKING_BUDGETS.get(esforco.strip().lower())
+        if escolhido is not None:
+            return {"thinkingBudget": escolhido}
+    return None
+
+
+def to_gemini_payload(
+    body: dict[str, Any],
+    signatures: ThoughtSignatureCache | None = None,
+    on_signature: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Converte um request chat.completions do OpenAI no payload do Gemini.
+
+    `signatures` e o cache onde as thought_signature das tool calls ficaram
+    guardadas: o formato OpenAI nao carrega esse campo de volta no historico.
+    `on_signature` recebe a origem de cada assinatura ("cliente", "cache" ou
+    "bypass") para o log e para o header `x-thought-signature`.
+    """
     system_chunks: list[str] = []
     tool_names: dict[str, str] = {}
     contents: list[dict[str, Any]] = []
@@ -205,7 +351,25 @@ def to_gemini_payload(body: dict[str, Any]) -> dict[str, Any]:
                     args = json.loads(function.get("arguments") or "{}")
                 except json.JSONDecodeError:
                     args = {"raw": function.get("arguments")}
-                parts.append({"functionCall": {"name": name, "args": args}})
+                # Relê a thought_signature e reinjeta na part: sem ela o Gemini 3
+                # devolve 400 "Function call is missing a thought_signature in
+                # functionCall parts". Ordem: o que o cliente mandou, o cache
+                # pelo tool_call_id e, por fim, o bypass oficial.
+                extra = call.get("extra_content") or {}
+                google_extra = extra.get("google") or {}
+                do_cliente = google_extra.get("thought_signature") or call.get("thoughtSignature")
+                do_cache = None
+                if not do_cliente and signatures is not None:
+                    do_cache = signatures.obter(call.get("id"))
+                signature = do_cliente or do_cache or SKIP_SIG
+                if on_signature is not None:
+                    on_signature("cliente" if do_cliente else ("cache" if do_cache else "bypass"))
+                parts.append(
+                    {
+                        "functionCall": {"name": name, "args": args},
+                        "thoughtSignature": signature,
+                    }
+                )
             if parts:
                 contents.append({"role": "model", "parts": parts})
             continue
@@ -237,6 +401,9 @@ def to_gemini_payload(body: dict[str, Any]) -> dict[str, Any]:
     stop = body.get("stop")
     if stop:
         generation["stopSequences"] = [stop] if isinstance(stop, str) else list(stop)
+    thinking = _thinking_config(body)
+    if thinking:
+        generation["thinkingConfig"] = thinking
     if generation:
         payload["generationConfig"] = generation
     return payload
@@ -288,13 +455,19 @@ class ToolCallIds:
 
 
 def _tool_calls(
-    parts: list[dict[str, Any]], ids: ToolCallIds | None = None
+    parts: list[dict[str, Any]],
+    ids: ToolCallIds | None = None,
+    signatures: ThoughtSignatureCache | None = None,
 ) -> list[dict[str, Any]]:
     """Converte functionCall em tool_calls do OpenAI.
 
     Com `ids` (streaming) a chamada ganha `index` e id estavel, e uma repeticao
     do mesmo `functionCall` nao e emitida de novo. Sem `ids` (resposta unica)
     o formato e o de `message.tool_calls`, que nao tem `index`.
+
+    `thoughtSignature` vai para `extra_content.google.thought_signature`
+    (extensao OpenAI-compativel, igual ao OpenRouter) e para `signatures`,
+    indexada pelo id gerado: o cliente nem sempre devolve o campo extra.
     """
     calls: list[dict[str, Any]] = []
     ocorrencias: dict[tuple[str, str], int] = {}
@@ -312,7 +485,12 @@ def _tool_calls(
             "type": "function",
             "function": {"name": name, "arguments": arguments},
         }
+        signature = part.get("thoughtSignature")
+        if signature:
+            call["extra_content"] = {"google": {"thought_signature": signature}}
         if ids is None:
+            if signatures is not None:
+                signatures.guardar(call["id"], signature)
             calls.append(call)
             continue
         index, call_id, nova = ids.obter(name, arguments, ocorrencia)
@@ -320,14 +498,18 @@ def _tool_calls(
             continue  # o Gemini repetiu a mesma chamada: ja foi enviada
         call["id"] = call_id
         call["index"] = index
+        if signatures is not None:
+            signatures.guardar(call_id, signature)
         calls.append(call)
     return calls
 
 
-def to_openai_response(data: dict[str, Any], model: str) -> dict[str, Any]:
+def to_openai_response(
+    data: dict[str, Any], model: str, signatures: ThoughtSignatureCache | None = None
+) -> dict[str, Any]:
     candidate = (data.get("candidates") or [{}])[0]
     parts = (candidate.get("content") or {}).get("parts") or []
-    calls = _tool_calls(parts)
+    calls = _tool_calls(parts, signatures=signatures)
     text = _text_of(parts)
     message: dict[str, Any] = {
         "role": "assistant",
@@ -374,7 +556,10 @@ def _error_event(message: str, kind: str = "upstream_error", code: int = 502) ->
 
 
 async def stream_openai(
-    response: httpx.Response, model: str, log: LogCallback | None = None
+    response: httpx.Response,
+    model: str,
+    log: LogCallback | None = None,
+    signatures: ThoughtSignatureCache | None = None,
 ) -> AsyncIterator[str]:
     """Traduz o SSE do Gemini para chunks no formato OpenAI.
 
@@ -416,7 +601,7 @@ async def stream_openai(
             text = _text_of(parts)
             if text:
                 delta["content"] = text
-            calls = _tool_calls(parts, ids)
+            calls = _tool_calls(parts, ids, signatures)
             if calls:
                 delta["tool_calls"] = calls
                 finish = "tool_calls"
@@ -562,13 +747,35 @@ class Upstream:
     model: str = ""
     response: httpx.Response | None = None
     error: JSONResponse | None = None
+    # origem -> quantidade de thought_signature usadas ("cliente"/"cache"/"bypass")
+    signatures: dict[str, int] = field(default_factory=dict)
 
 
-async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstream:
-    """Percorre os modelos na ordem configurada e troca de modelo a cada 429."""
+def _signature_headers(signatures: dict[str, int]) -> dict[str, str]:
+    """Header que diz de onde veio cada thoughtSignature deste request."""
+    if not signatures:
+        return {}
+    partes = ";".join(f"{origem}={qtd}" for origem, qtd in sorted(signatures.items()))
+    return {"x-thought-signature": partes}
+
+
+async def call_gemini(
+    state: State, body: dict[str, Any], stream: bool, log: LogCallback | None = None
+) -> Upstream:
+    """Percorre os modelos na ordem configurada e troca de modelo a cada 429.
+
+    `log` recebe as linhas ja prefixadas com o id do request; sem ele, cai no
+    LogBus do state.
+    """
+    emit = log or state.log.emit
     config = state.config
     models = [model.strip() for model in config.models if model.strip()] or [DEFAULT_MODELS[0]]
-    payload = to_gemini_payload(body)
+    assinaturas: dict[str, int] = {}
+
+    def _conta(origem: str) -> None:
+        assinaturas[origem] = assinaturas.get(origem, 0) + 1
+
+    payload = to_gemini_payload(body, state.signatures, _conta)
     client = state.client
     if client is None:  # pragma: no cover - so acontece sem lifespan
         return Upstream(error=_error_response(500, "cliente HTTP nao inicializado"))
@@ -579,42 +786,54 @@ async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstr
             )
         )
 
+    if assinaturas:
+        emit(
+            "thoughtSignature: "
+            + ", ".join(f"{origem}={qtd}" for origem, qtd in sorted(assinaturas.items()))
+        )
+
     attempts = max(config.max_attempts, 1)
     rotation = len(models) > 1
     fallback_wait = max(config.retry_wait, 0.0)
     retry_after: float | None = None
     last_error = "cota esgotada"
-    indisponiveis: dict[str, str] = {}  # modelo -> motivo do 404 (aposentado/fora da conta)
+    indisponiveis: dict[str, str] = {}  # modelo -> motivo do 404 visto nesta chamada
     falha_upstream: tuple[int, str] | None = None  # (status, mensagem) de 5xx ou rede
 
     for attempt in range(1, attempts + 1):
         cota_esgotada = False
         for model in models:
-            if model in indisponiveis:
+            if model in state.retirados or model in indisponiveis:
+                # ja foi dado como aposentado: nao volta para a rotacao
                 continue
             now = time.monotonic()
             ready_at = state.cooldown.get(model, 0.0)
-            if rotation and ready_at > now:
-                state.log.emit(f"pula {model}: cota esgotada por mais {ready_at - now:.0f}s")
+            if ready_at > now:
+                # Em cooldown conta como "sem cota": se a lista toda estiver
+                # assim, esperamos so o que falta para o primeiro liberar.
+                cota_esgotada = True
+                emit(f"pula {model}: cota esgotada por mais {ready_at - now:.0f}s")
                 continue
-            state.log.emit(f"tentativa {attempt}/{attempts} modelo {model}")
+            emit(f"tentativa {attempt}/{attempts} modelo {model}")
             try:
                 response = await _generate(client, config, model, payload, stream)
             except httpx.HTTPError as exc:
-                state.log.emit(f"erro de rede em {model}: {exc}")
+                emit(f"erro de rede em {model}: {exc}")
                 last_error = f"erro de rede em {model}: {exc}"
                 falha_upstream = (502, last_error)
                 continue
 
             if response.status_code == 429:
                 cota_esgotada = True
-                data = None if stream else _json_or_none(response)
-                delay = _retry_after(response, data)
+                # 429 nao e stream: o corpo e um JSON finito com o RetryInfo.
+                # Ler antes de descartar e o unico jeito de aproveitar o atraso
+                # que o Google pede (o header retry-after quase nunca vem).
                 await _discard(response)
-                retry_after = max(retry_after or 0.0, delay or 0.0) or None
-                if rotation:
-                    state.cooldown[model] = time.monotonic() + (delay or fallback_wait)
-                state.log.emit(
+                delay = _retry_after(response, _json_or_none(response))
+                if delay is not None:
+                    retry_after = delay  # vale o ultimo pedido, nao o maior
+                state.cooldown[model] = time.monotonic() + (delay or fallback_wait)
+                emit(
                     f"429 em {model}"
                     + (f" (retry-after {delay:.0f}s)" if delay else "")
                     + (" -> proximo modelo" if rotation else "")
@@ -623,12 +842,14 @@ async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstr
                 continue
 
             if response.status_code == 404:
-                # modelo aposentado ou fora da conta: repetir nao ajuda, tenta o proximo
+                # modelo aposentado ou fora da conta: repetir nunca ajuda, entao
+                # ele sai da rotacao ate o proxy reiniciar.
                 message = _error_message(_json_or_none(response)) or f"HTTP 404 de {model}"
                 await _discard(response)
                 indisponiveis[model] = message
+                state.retirados[model] = message
                 last_error = f"404 em {model}: {message}"
-                state.log.emit(f"404 em {model}: {message} -> proximo modelo")
+                emit(f"404 em {model}: {message} -> retirado da rotacao")
                 continue
 
             if response.status_code >= 500:
@@ -637,7 +858,7 @@ async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstr
                 await _discard(response)
                 last_error = f"{response.status_code} em {model}: {message}"
                 falha_upstream = (response.status_code, f"{model}: {message}")
-                state.log.emit(
+                emit(
                     f"erro {response.status_code} em {model}: {message}"
                     + (" -> proximo modelo" if rotation else "")
                 )
@@ -648,46 +869,57 @@ async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstr
                     _error_message(_json_or_none(response))
                     or f"HTTP {response.status_code} de {model}"
                 )
-                state.log.emit(f"erro {response.status_code} em {model}: {message}")
+                emit(f"erro {response.status_code} em {model}: {message}")
                 await _discard(response)
-                return Upstream(error=_error_response(response.status_code, message))
+                return Upstream(
+                    error=_error_response(response.status_code, message), signatures=assinaturas
+                )
 
-            state.log.emit(f"ok {model}")
-            return Upstream(model=model, response=response)
+            emit(f"ok {model}")
+            return Upstream(model=model, response=response, signatures=assinaturas)
 
-        if attempt >= attempts or len(indisponiveis) == len(models) or not cota_esgotada:
+        vivos = [m for m in models if m not in state.retirados and m not in indisponiveis]
+        if attempt >= attempts or not cota_esgotada or not vivos:
             break
-        wait = retry_after or fallback_wait
-        state.log.emit(f"todos os modelos esgotados ({', '.join(models)}); aguardando {wait:.0f}s")
+        now = time.monotonic()
+        restante = max(min(state.cooldown.get(m, now) - now for m in vivos), 0.0)
+        wait = retry_after if retry_after is not None else (restante or fallback_wait)
+        if wait > MAX_WAIT:
+            # cota diaria (retryDelay de horas): nao vale segurar a requisicao
+            emit(f"espera de {wait:.0f}s passa do limite de {MAX_WAIT:.0f}s -> 429 ao cliente")
+            break
+        emit(f"todos os modelos esgotados ({', '.join(vivos)}); aguardando {wait:.0f}s")
         await _wait(wait)
-        for model in models:  # libera o cooldown depois da espera
+        for model in vivos:  # libera o cooldown depois da espera
             state.cooldown.pop(model, None)
         retry_after = None
 
-    if len(indisponiveis) == len(models):
-        detalhes = "; ".join(f"{nome}: {motivo}" for nome, motivo in indisponiveis.items())
-        state.log.emit(f"nenhum modelo da lista esta disponivel: {detalhes}")
+    mortos = {m: indisponiveis.get(m) or state.retirados.get(m) for m in models}
+    if not [m for m in models if not mortos[m]]:
+        detalhes = "; ".join(f"{nome}: {motivo}" for nome, motivo in mortos.items())
+        emit(f"nenhum modelo da lista existe para esta chave: {detalhes}")
         return Upstream(
             error=_error_response(
                 404,
                 f"nenhum modelo da lista existe para esta chave ({detalhes}). "
                 "Atualize a lista com 'descobrir modelos pela chave'.",
                 "model_not_found",
-            )
+            ),
+            signatures=assinaturas,
         )
 
     if falha_upstream is not None and retry_after is None:
         # sem 429 no caminho: o problema foi do upstream (rede/5xx), nao cota
         status, message = falha_upstream
-        state.log.emit(f"falhou apos {attempts} tentativa(s): {message}")
-        return Upstream(error=_error_response(status, message))
+        emit(f"falhou apos {attempts} tentativa(s): {message}")
+        return Upstream(error=_error_response(status, message), signatures=assinaturas)
 
-    state.log.emit(f"falhou apos {attempts} tentativa(s): {last_error}")
+    emit(f"falhou apos {attempts} tentativa(s): {last_error}")
     hint = f" Aguarde {retry_after:.0f}s." if retry_after else ""
     error = _error_response(429, f"Cota esgotada em todos os modelos.{hint}", "rate_limit")
     if retry_after:
         error.headers["retry-after"] = str(int(retry_after))
-    return Upstream(error=error)
+    return Upstream(error=error, signatures=assinaturas)
 
 
 
@@ -710,16 +942,23 @@ def create_app(state: State) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
-        return {"status": "ok", "models": state.config.models, "port": state.config.port}
+        return {
+            "status": "ok",
+            "models": state.config.models,
+            "retired": dict(state.retirados),
+            "port": state.config.port,
+        }
 
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
         created = int(time.time())
+        # modelo retirado (404) sai da lista: ele tambem saiu da rotacao
+        ativos = [model for model in state.config.models if model not in state.retirados]
         return {
             "object": "list",
             "data": [
                 {"id": model, "object": "model", "created": created, "owned_by": "google"}
-                for model in state.config.models
+                for model in ativos
             ],
         }
 
@@ -732,9 +971,17 @@ def create_app(state: State) -> FastAPI:
         if not isinstance(body, dict) or not body.get("messages"):
             return _error_response(400, "campo messages obrigatorio", "invalid_request_error")
 
+        # id curto por request: correlaciona as linhas do log (rotacao, retirada,
+        # 429) que antes ficavam soltas e indistinguiveis entre requests.
+        rid = uuid.uuid4().hex[:8]
+
+        def log(message: str) -> None:
+            state.log.emit(f"[{rid}] {message}")
+
         stream = bool(body.get("stream"))
-        upstream = await call_gemini(state, body, stream)
+        upstream = await call_gemini(state, body, stream, log)
         if upstream.error is not None:
+            upstream.error.headers.update(_signature_headers(upstream.signatures))
             return upstream.error
         response = upstream.response
         if response is None:  # pragma: no cover - defensivo
@@ -742,9 +989,13 @@ def create_app(state: State) -> FastAPI:
 
         if stream:
             return StreamingResponse(
-                stream_openai(response, upstream.model, state.log.emit),
+                stream_openai(response, upstream.model, log, signatures=state.signatures),
                 media_type="text/event-stream",
-                headers={"cache-control": "no-cache", "x-model-used": upstream.model},
+                headers={
+                    "cache-control": "no-cache",
+                    "x-model-used": upstream.model,
+                    **_signature_headers(upstream.signatures),
+                },
             )
 
         data = _json_or_none(response)
@@ -753,13 +1004,17 @@ def create_app(state: State) -> FastAPI:
             return _error_response(502, "resposta invalida do Gemini")
         falha = _body_error(data)
         if falha:
-            state.log.emit(f"erro no corpo de {upstream.model}: {falha}")
+            log(f"erro no corpo de {upstream.model}: {falha}")
             return _error_response(502, f"{upstream.model}: {falha}")
         if not data.get("candidates"):
-            state.log.emit(f"{upstream.model} respondeu sem candidates")
+            log(f"{upstream.model} respondeu sem candidates")
             return _error_response(502, f"{upstream.model}: resposta sem candidates")
         return JSONResponse(
-            to_openai_response(data, upstream.model), headers={"x-model-used": upstream.model}
+            to_openai_response(data, upstream.model, state.signatures),
+            headers={
+                "x-model-used": upstream.model,
+                **_signature_headers(upstream.signatures),
+            },
         )
 
     return app
@@ -831,4 +1086,3 @@ class ProxyServer:
         if thread is not None:
             thread.join(timeout)
         self.state.log.emit("proxy parado")
-

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 
 import httpx
 import pytest
@@ -109,7 +111,9 @@ def test_espera_usada_so_no_fallback_final(monkeypatch, segundos, espera):
         resposta = post(client)
 
     assert resposta.status_code == 429
-    assert esperas == [espera]
+    # a espera e o que falta do cooldown pedido pelo upstream (que aqui vem do
+    # fallback retry_wait), nao um valor fixo
+    assert esperas == [pytest.approx(espera, abs=0.1)]
 
 
 def test_modelo_unico_repete_com_espera(monkeypatch):
@@ -411,4 +415,257 @@ def test_tool_calls_diferentes_ganham_index_crescente(monkeypatch):
     calls = tool_calls_de(resposta)
     assert [call["index"] for call in calls] == [0, 1]
     assert len({call["id"] for call in calls}) == 2
+
+
+# --------------------------------------------------------------------------- #
+# thoughtSignature: o Gemini 3 exige a assinatura de volta na functionCall
+# --------------------------------------------------------------------------- #
+
+
+def sse_com_tool_call(assinatura: str | None) -> str:
+    part: dict = {"functionCall": {"name": "run_command", "args": {"command": "git status"}}}
+    if assinatura:
+        part["thoughtSignature"] = assinatura
+    return (
+        linha_sse({"candidates": [{"content": {"parts": [part]}}]})
+        + linha_sse({"candidates": [{"content": {"parts": [part]}}]})  # repeticao do Gemini
+        + linha_sse({"candidates": [{"content": {"parts": []}, "finishReason": "STOP"}]})
+    )
+
+
+def test_stream_guarda_thought_signature_por_tool_call_id(monkeypatch):
+    monkeypatch.setattr(proxy, "_generate", fake_stream(sse_com_tool_call("sig-do-stream")))
+    state = state_with(["m1"])
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client, stream=True)
+
+    calls = tool_calls_de(resposta)
+    assert len(calls) == 1
+    assert calls[0]["extra_content"]["google"]["thought_signature"] == "sig-do-stream"
+    assert state.signatures.obter(calls[0]["id"]) == "sig-do-stream"
+
+
+def test_assinatura_reinjetada_no_request_seguinte(monkeypatch):
+    payloads: list[dict] = []
+
+    async def fake_generate(client, config, model, payload, stream):
+        payloads.append(payload)
+        if len(payloads) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "name": "run_command",
+                                            "args": {"command": "git status"},
+                                        },
+                                        "thoughtSignature": "sig-real",
+                                    }
+                                ]
+                            },
+                            "finishReason": "STOP",
+                        }
+                    ]
+                },
+            )
+        return ok_response(model)
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["m1"])
+    with TestClient(proxy.create_app(state)) as client:
+        primeira = post(client).json()
+        chamada = primeira["choices"][0]["message"]["tool_calls"][0]
+        # o Cline devolve a tool call sem extra_content, so com o id
+        segunda = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "ignorado",
+                "messages": MESSAGES
+                + [
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": chamada["id"],
+                                "type": "function",
+                                "function": chamada["function"],
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": chamada["id"], "content": "On branch main"},
+                ],
+            },
+        )
+
+    assert segunda.status_code == 200
+    function_part = payloads[1]["contents"][1]["parts"][0]
+    assert function_part["functionCall"]["name"] == "run_command"
+    assert function_part["thoughtSignature"] == "sig-real"
+    # o header diz de onde veio a assinatura deste request
+    assert segunda.headers["x-thought-signature"] == "cache=1"
+
+
+# --------------------------------------------------------------------------- #
+# Correcoes pos-relatorio: retryDelay do 429, modelo retirado, cooldown e log
+# --------------------------------------------------------------------------- #
+
+
+def quota_sem_header(segundos: str) -> httpx.Response:
+    """429 sem header Retry-After: o atraso so existe no corpo (caso do stream)."""
+    return httpx.Response(
+        429,
+        json={
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "quota",
+                "details": [{"retryDelay": segundos}],
+            }
+        },
+    )
+
+
+def test_429_em_stream_usa_retry_delay_do_corpo(monkeypatch):
+    esperas: list[float] = []
+
+    async def fake_wait(seconds):
+        esperas.append(seconds)
+
+    async def fake_generate(client, config, model, payload, stream):
+        return quota_sem_header("9s")
+
+    monkeypatch.setattr(proxy, "_wait", fake_wait)
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["m1"], max_attempts=2, retry_wait=65.0)
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client, stream=True)
+
+    assert resposta.status_code == 429
+    assert esperas == [pytest.approx(9.0, abs=0.1)]  # e nao os 65 do retry_wait
+    assert resposta.headers["retry-after"] == "9"
+
+
+def test_ultimo_retry_delay_vale_para_o_cliente(monkeypatch):
+    atrasos = {"m1": "9s", "m2": "3s"}
+
+    async def fake_generate(client, config, model, payload, stream):
+        return quota_sem_header(atrasos[model])
+
+    async def fake_wait(seconds):
+        return None
+
+    monkeypatch.setattr(proxy, "_wait", fake_wait)
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["m1", "m2"], max_attempts=1)
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 429
+    assert resposta.headers["retry-after"] == "3"  # ultimo pedido, nao o maior
+
+
+def test_modelo_aposentado_sai_da_rotacao(monkeypatch):
+    chamadas: list[str] = []
+
+    async def fake_generate(client, config, model, payload, stream):
+        chamadas.append(model)
+        if model == "morto":
+            return httpx.Response(
+                404,
+                json={"error": {"code": 404, "message": "no longer available to new users"}},
+            )
+        return ok_response(model)
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["morto", "vivo"])
+    with TestClient(proxy.create_app(state)) as client:
+        primeira = post(client)
+        segunda = post(client)
+        saude = client.get("/health").json()
+        modelos = [item["id"] for item in client.get("/v1/models").json()["data"]]
+
+    assert primeira.status_code == segunda.status_code == 200
+    assert chamadas == ["morto", "vivo", "vivo"]  # o morto nao foi tentado de novo
+    assert "no longer available" in state.retirados["morto"]
+    assert saude["retired"] == {"morto": state.retirados["morto"]}
+    assert modelos == ["vivo"]
+
+
+def test_todos_retirados_responde_404_sem_chamar_o_gemini(monkeypatch):
+    chamadas: list[str] = []
+
+    async def fake_generate(client, config, model, payload, stream):
+        chamadas.append(model)
+        return httpx.Response(404, json={"error": {"code": 404, "message": f"{model} morreu"}})
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["m1", "m2"], max_attempts=1)
+    with TestClient(proxy.create_app(state)) as client:
+        primeira = post(client)
+        segunda = post(client)
+
+    assert primeira.status_code == 404
+    assert segunda.status_code == 404
+    assert chamadas == ["m1", "m2"]  # a segunda ja sabe que nao ha ninguem vivo
+    assert "m1 morreu" in segunda.text and "m2 morreu" in segunda.text
+
+
+def test_modelo_unico_espera_so_o_restante_do_cooldown(monkeypatch):
+    esperas: list[float] = []
+
+    async def fake_wait(seconds):
+        esperas.append(seconds)
+
+    async def fake_generate(client, config, model, payload, stream):
+        return ok_response(model)
+
+    monkeypatch.setattr(proxy, "_wait", fake_wait)
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["unico"], max_attempts=2, retry_wait=60.0)
+    state.cooldown["unico"] = time.monotonic() + 5  # sobrou de um 429 anterior
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 200
+    assert len(esperas) == 1
+    assert 0 < esperas[0] <= 5.1  # nao os 60 do retry_wait
+
+
+def test_cota_diaria_nao_segura_a_requisicao(monkeypatch):
+    async def fake_wait(seconds):  # pragma: no cover - nao deve dormir
+        raise AssertionError(f"nao podia esperar {seconds}s")
+
+    async def fake_generate(client, config, model, payload, stream):
+        return quota_sem_header("58578s")  # ~16h: cota diaria esgotada
+
+    monkeypatch.setattr(proxy, "_wait", fake_wait)
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["m1"], max_attempts=2, retry_wait=65.0)
+    with TestClient(proxy.create_app(state)) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 429
+    assert resposta.headers["retry-after"] == "58578"
+    # o modelo fica marcado ate a cota voltar: requests seguintes nem o tentam
+    assert state.cooldown["m1"] > time.monotonic() + 3600
+
+
+def test_log_leva_id_do_request(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream):
+        return ok_response(model)
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["m1"])
+    with TestClient(proxy.create_app(state)) as client:
+        post(client)
+        post(client)
+
+    ids = {linha.split("]")[0][-8:] for linha in state.log.lines() if "tentativa" in linha}
+    assert len(ids) == 2  # um id por request
+    assert all(re.match(r"\d\d:\d\d:\d\d \[\w{8}\] ", linha) for linha in state.log.lines())
 

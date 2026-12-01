@@ -141,32 +141,42 @@ upstream = "https://generativelanguage.googleapis.com/v1beta"
 
 - **Ordem importa**: o primeiro é o preferido. Lista vazia cai no `gemini-3.8-flash`.
 - **Nomes envelhecem**: o Gemini aposenta modelos (`gemini-2.5-flash`, por exemplo,
-  já responde `404 no longer available`). Use **descobrir modelos pela chave** na TUI
-  quando aparecer 404.
-- **`retry_wait`**: espera em segundos quando *todos* os modelos retornaram 429.
+  já responde `404 no longer available`). Um 404 **retira o modelo da rotação** até o
+  proxy reiniciar: ele aparece em `retired` no `/health` e sai do `/v1/models`.
+  Use **descobrir modelos pela chave** na TUI quando aparecer 404.
+- **`retry_wait`**: espera em segundos quando *todos* os modelos retornaram 429 sem
+  informar `retryDelay`. É o piso, não a regra: o atraso pedido pelo Google manda.
 - **`max_attempts`**: quantas rodadas completas pela lista (2 = cada modelo é tentado
   até 2 vezes por requisição).
-- **Um modelo só?** O comportamento volta a ser o sleep simples de 65 s com retry.
+- **Um modelo só?** Funciona igual: o modelo entra em cooldown e a próxima requisição
+  espera apenas o que falta para ele liberar (não um `retry_wait` inteiro).
 - **`api_key`** vazio usa `GEMINI_API_KEY` (do shell ou do `.env`).
 
 ### Como o proxy decide (por requisição)
 
 1. Tenta o modelo 1. **200** → devolve ao Cline, fim.
-2. **429** → não dorme. Marca o modelo em cooldown (pelo `Retry-After`, se houver) e
-   tenta o modelo 2, depois o 3.
-3. **404** (modelo aposentado ou fora da conta) → não insiste nesse nome: pula para o
-   próximo modelo da lista, imediatamente.
+2. **429** → não dorme. Lê o `retryDelay` do corpo (é o único lugar onde ele aparece
+   em streaming; o header `Retry-After` quase nunca vem), marca o modelo em cooldown
+   por esse tempo e tenta o modelo 2, depois o 3.
+3. **404** (modelo aposentado ou fora da conta) → retira o modelo da rotação e pula
+   para o próximo, imediatamente. Nenhuma requisição seguinte tenta o nome morto.
 4. **5xx** (`503 high demand`, `500`) → erro transitório do Gemini: pula para o próximo
    modelo, sem esperar. Se todos derem 5xx, devolve o status original com a mensagem.
-5. Todas as tentativas da rodada terminaram em 429 → aí sim espera
-   `Retry-After` (quando o Gemini informa) ou `retry_wait` e reinicia a rodada.
-6. Rodadas esgotadas → só então o proxy devolve **429** ao Cline, com `Retry-After`.
+5. Todos os modelos da rodada ficaram em 429/cooldown → espera o que falta para o
+   primeiro liberar (limitado a 120 s) e reinicia a rodada.
+6. Rodadas esgotadas → só então o proxy devolve **429** ao Cline, com `retry-after`
+   do **último** pedido do Google (o valor mais recente, não o maior da rodada).
 7. Se **todos** os nomes da lista deram 404, devolve **404** com o motivo de cada um
    (não adianta esperar: é só atualizar a lista).
 
 Modelos em cooldown são pulados nas requisições seguintes, então o Cline não queima
 uma chamada por requisição em modelo sabidamente esgotado. Outros erros (400, 403)
 são devolvidos na hora, com a mensagem original do Gemini.
+
+**Cota diária**: quando o `retryDelay` passa de 120 s (`MAX_WAIT`), o proxy não segura
+a requisição dormindo — devolve 429 com o `retry-after` real e deixa o modelo em
+cooldown pelo tempo informado. Na prática é o caso de "cota do dia acabou": o log
+mostra algo como `429 em gemini-3-flash-preview (retry-after 58578s)`.
 
 A espera de `retry_wait` só acontece quando houve **429**; erro de rede (sem conexão)
 devolve **502** com a mensagem — nunca um 429 falso de "cota esgotada".
@@ -282,6 +292,25 @@ no Cline CLI, em `~/.cline/`). Ou seja: **você não precisa abrir o Cline dentr
 pasta do proxy**. O proxy só precisa estar rodando em `127.0.0.1` — pode estar
 ligado em outro terminal Termux, em outra pasta, ou headless.
 
+### Cline CLI (`cline`) no Termux
+
+O CLI guarda o provider em `~/.cline/data/settings/providers.json`
+(`lastUsedProvider`), **não** por pasta. Se o `cline` continuar abrindo com outro
+provider (deepseek, gemini direto etc.), é esse arquivo: o último `auth` ganhou.
+Aponte o CLI para o proxy uma vez:
+
+```bash
+cline auth openai-compatible \
+  -b http://127.0.0.1:8787/v1 \
+  -k proxy \
+  -m gemini-3.8-flash
+```
+
+Saída esperada: `Provider configured: openai-compatible (gemini-3.8-flash)`.
+Trocar de provider de novo (ex.: voltar para `gemini`) é só `cline auth -p gemini`.
+O `-P/--provider` numa execução isolada também funciona sem gravar nada:
+`cline -P openai-compatible -m gemini-3.8-flash "tarefa"`.
+
 O proxy escuta só em loopback (`127.0.0.1`), então nada fica exposto na rede.
 
 ## Sem TUI (headless)
@@ -306,7 +335,10 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 ```
 
 Resposta inclui o header `x-model-used` mostrando qual modelo atendeu — ótimo para
-conferir a rotação. Para streaming use `"stream": true`.
+conferir a rotação. Para streaming use `"stream": true`. Já `x-thought-signature`
+(`cache=1`, `bypass=1`, `cliente=1`) diz de onde veio a assinatura de pensamento de
+cada tool call reenviada no histórico. `/health` lista os modelos e mostra em
+`retired` os que responderam 404 (e que saíram da rotação).
 
 ## Testes
 
@@ -319,7 +351,8 @@ com espera, uso de `Retry-After` só no fallback, tradução de SSE, conversão 
 `tool_calls`, persistência do `config.toml` e montagem da TUI. Também cobrem as
 falhas do stream (erro no corpo, prompt bloqueado, queda de conexão, stream
 truncado), o `index`/id estáveis das tool calls, a rotação por 404/5xx e erro de
-rede devolvendo 502 (sem espera).
+rede devolvendo 502 (sem espera), e a preservação da `thoughtSignature` (cache por
+`tool_call_id`, reinjeção no request seguinte e bypass oficial quando o id sumiu).
 
 
 ## Limites conhecidos
@@ -329,9 +362,30 @@ rede devolvendo 502 (sem espera).
   ferramenta igual; só perde o "digitando" dos argumentos. Cada chamada leva
   `index` e id fixo, e o mesmo `functionCall` repetido no stream sai uma vez só.
 - Imagens só como `data:` URI; `image_url` com `http(s)` é ignorada na conversão.
-- Parts de "pensamento" (`thought: true`) do Gemini 2.5 são descartados.
-- Cooldown de modelo vive só na memória: reiniciar o proxy zera.
-- Só `POST /v1/chat/completions` e `GET /v1/models` (sem embeddings/completions).
+- `reasoning_effort` / `reasoning.effort` viram `generationConfig.thinkingConfig`
+  (`minimal`=1024, `low`=2048, `medium`=8192, `high`=16384, `xhigh`=24576 tokens).
+  `enabled: false` **não** manda orçamento zero: desligar raciocínio é recusado por
+  alguns modelos, então o proxy simplesmente não manda nada.
+- Com raciocínio ligado, o `max_tokens` inclui os tokens de pensamento: um
+  `max_tokens` pequeno volta **vazio** (o modelo gastou tudo pensando). Se precisar
+  de respostas curtas e determinísticas, não mande esforço de raciocínio.
+- Parts de "pensamento" (`thought: true`) do Gemini 2.5 são descartados do texto.
+  A `thoughtSignature` das function calls **é preservada**: o proxy guarda a
+  assinatura em memória, indexada pelo `tool_call_id` que ele mesmo gera, e
+  reinjeta na `functionCall` quando a chamada volta no histórico — o formato
+  OpenAI não tem esse campo, então sem isso o Gemini 3 responderia
+  `400 Function call is missing a thought_signature in functionCall parts`.
+  Se o id não estiver no cache (proxy reiniciado, outro processo), a chamada sai
+  com `skip_thought_signature_validator`, o bypass oficial do Google.
+  O header `x-thought-signature` (ex.: `cache=1;bypass=0`) mostra de onde veio cada
+  assinatura no request, e o log repete isso na linha `thoughtSignature: ...`.
+- Cooldown, modelos retirados (404) e cache de assinaturas vivem só na memória:
+  reiniciar o proxy zera os três (o cooldown volta cheio; o modelo morto é sondado
+  de novo; as assinaturas caem no bypass).
+- Cada linha do log começa com `[id]` do request (8 hex), para correlacionar
+  `tentativa`/`429`/`404`/`ok` de requisições concorrentes.
+- Só `POST /v1/chat/completions`, `GET /v1/models` e `GET /health`
+  (sem embeddings/completions).
 - Proxy escuta em `127.0.0.1` (loopback); não use `0.0.0.0` sem rede confiável.
 
 ## Problemas comuns
@@ -341,8 +395,11 @@ rede devolvendo 502 (sem espera).
 | `ERRO: nao subiu na porta 8787 (porta ocupada?)` | outro processo usa a porta: `pkill -f "python -m app"` ou troque a porta na TUI |
 | `401 ... Defina GEMINI_API_KEY` | chave ausente: exporte a variável ou preencha na TUI |
 | Cline recebe 429 | todos os modelos e tentativas esgotaram — veja o log; aumente `retry_wait`/lista |
-| `404 ... no longer available to new users` | modelo aposentado pelo Google: o proxy já pula para o próximo da lista; se todos caírem, use **descobrir modelos pela chave** |
+| `429 ... (retry-after 58578s)` no log | cota **diária** estourada naquele modelo: ele fica fora até o reset; ponha outro modelo na lista |
+| `404 ... no longer available to new users` | modelo aposentado: sai da rotação na hora e aparece em `retired` no `/health`; se sobrar nenhum vivo, use **descobrir modelos pela chave** |
+| resposta vazia com `finish_reason: length` | `max_tokens` pequeno consumido pelo raciocínio: aumente `max_tokens` ou não peça esforço |
 | Cline mostra erro no meio da resposta | é o proxy avisando: veja o log (queda de conexão, prompt bloqueado, timeout de 180 s ou resposta incompleta) |
+| `400 Function call is missing a thought_signature` | o cliente inventou o `tool_call_id` ou o proxy reiniciou no meio da conversa: o cache em memória perdeu a assinatura e o bypass não cobriu a chamada — reinicie a tarefa no Cline |
 | `TUI indisponivel` | `pip install textual` ou use o menu de fallback: `python -m app --tui rich` |
 | Log cortado no celular | vire o aparelho na horizontal; a TUI se adapta |
 
