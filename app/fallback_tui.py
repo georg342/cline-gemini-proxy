@@ -6,8 +6,10 @@ se pede explicitamente `python -m app --tui rich`.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Callable
 
+import httpx
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.patch_stdout import patch_stdout
@@ -17,6 +19,7 @@ from rich.table import Table
 
 from . import config as config_module
 from .config import Config
+from .discovery import listar_modelos
 from .proxy import ProxyServer, State, new_state
 
 MODELOS_SUGERIDOS = [
@@ -79,6 +82,17 @@ def mascarar(chave: str) -> str:
     return "****" if chave else "vazio (usa GEMINI_API_KEY)"
 
 
+def aplicar_selecao(disponiveis: list[str], texto: str) -> list[str] | None:
+    """'1,3' -> modelos nas posições 1 e 3. 'todos' -> tudo. Vazio -> None (cancela)."""
+    bruto = texto.strip().lower()
+    if not bruto:
+        return None
+    if bruto in {"todos", "all", "*"}:
+        return list(disponiveis)
+    numeros = sorted({int(parte) for parte in bruto.replace(",", " ").split() if parte.isdigit()})
+    return [disponiveis[n - 1] for n in numeros if 0 < n <= len(disponiveis)]
+
+
 class FallbackTui:
     """Menu sequencial; cada opção é um número."""
 
@@ -139,6 +153,7 @@ class FallbackTui:
             "5": self._configurar,
             "6": self._mostrar_log,
             "7": self._salvar,
+            "8": self._descobrir,
         }
         acao = acoes.get(opcao)
         if acao is None:
@@ -161,7 +176,8 @@ class FallbackTui:
         self.console.print(
             "[bold]1[/bold] iniciar  [bold]2[/bold] parar  [bold]3[/bold] status\n"
             "[bold]4[/bold] modelos  [bold]5[/bold] config  [bold]6[/bold] log  "
-            "[bold]7[/bold] salvar  [bold]0[/bold] sair"
+            "[bold]7[/bold] salvar\n"
+            "[bold]8[/bold] descobrir modelos pela chave  [bold]0[/bold] sair"
         )
 
     # ------------------------------------------------------------------ #
@@ -269,6 +285,51 @@ class FallbackTui:
             self.console.print(f"[red]falha ao salvar: {exc}[/red]")
             return
         self.console.print(f"[green]salvo[/green] em {caminho}")
+
+    def _descobrir(self) -> None:
+        cfg = self.state.config
+        chave = (
+            self._ler(f"api key para descobrir [{mascarar(cfg.resolved_api_key())}]: ").strip()
+            or cfg.resolved_api_key()
+        )
+        if not chave:
+            self.console.print("[yellow]sem chave: nada a descobrir[/yellow]")
+            return
+        self.console.print("consultando a API do Gemini...")
+        try:
+            disponiveis = asyncio.run(listar_modelos(chave, cfg.upstream))
+        except (httpx.HTTPError, ValueError) as exc:
+            self.console.print(f"[red]falha: {exc}[/red]")
+            return
+        if not disponiveis:
+            self.console.print("[yellow]nenhum modelo com generateContent nessa chave[/yellow]")
+            return
+
+        tabela = Table(box=None, header_style="bold")
+        tabela.add_column("#", width=4)
+        tabela.add_column("modelo")
+        for posicao, modelo in enumerate(disponiveis, start=1):
+            tabela.add_row(str(posicao), modelo)
+        self.console.print(tabela)
+
+        escolha = self._ler("quais usar? ex: 1,3 (Enter cancela, 'todos' = lista toda): ")
+        escolhidos = aplicar_selecao(disponiveis, escolha)
+        if escolhidos is None:
+            self.console.print("cancelado")
+            return
+        if not escolhidos:
+            self.console.print("[yellow]nada selecionado, lista mantida[/yellow]")
+            return
+        self.state.config = Config(
+            models=escolhidos,
+            port=cfg.port,
+            retry_wait=cfg.retry_wait,
+            max_attempts=cfg.max_attempts,
+            api_key=cfg.api_key or chave,
+            upstream=cfg.upstream,
+        ).clean()
+        self.console.print(f"rotacao: {' -> '.join(self.state.config.models)}")
+        self._salvar()
 
     def _mostrar_log(self) -> None:
         linhas = self.state.log.lines()[-30:]
