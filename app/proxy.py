@@ -21,7 +21,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .config import Config
+from .config import DEFAULT_MODELS, Config
 
 LogCallback = Callable[[str], None]
 
@@ -567,7 +567,7 @@ class Upstream:
 async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstream:
     """Percorre os modelos na ordem configurada e troca de modelo a cada 429."""
     config = state.config
-    models = [model.strip() for model in config.models if model.strip()] or ["gemini-2.5-flash"]
+    models = [model.strip() for model in config.models if model.strip()] or [DEFAULT_MODELS[0]]
     payload = to_gemini_payload(body)
     client = state.client
     if client is None:  # pragma: no cover - so acontece sem lifespan
@@ -584,9 +584,14 @@ async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstr
     fallback_wait = max(config.retry_wait, 0.0)
     retry_after: float | None = None
     last_error = "cota esgotada"
+    indisponiveis: dict[str, str] = {}  # modelo -> motivo do 404 (aposentado/fora da conta)
+    falha_upstream: tuple[int, str] | None = None  # (status, mensagem) de 5xx ou rede
 
     for attempt in range(1, attempts + 1):
+        cota_esgotada = False
         for model in models:
+            if model in indisponiveis:
+                continue
             now = time.monotonic()
             ready_at = state.cooldown.get(model, 0.0)
             if rotation and ready_at > now:
@@ -598,9 +603,11 @@ async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstr
             except httpx.HTTPError as exc:
                 state.log.emit(f"erro de rede em {model}: {exc}")
                 last_error = f"erro de rede em {model}: {exc}"
+                falha_upstream = (502, last_error)
                 continue
 
             if response.status_code == 429:
+                cota_esgotada = True
                 data = None if stream else _json_or_none(response)
                 delay = _retry_after(response, data)
                 await _discard(response)
@@ -615,6 +622,27 @@ async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstr
                 last_error = f"429 em {model}"
                 continue
 
+            if response.status_code == 404:
+                # modelo aposentado ou fora da conta: repetir nao ajuda, tenta o proximo
+                message = _error_message(_json_or_none(response)) or f"HTTP 404 de {model}"
+                await _discard(response)
+                indisponiveis[model] = message
+                last_error = f"404 em {model}: {message}"
+                state.log.emit(f"404 em {model}: {message} -> proximo modelo")
+                continue
+
+            if response.status_code >= 500:
+                # erro transitorio do Gemini (503 high demand, 500): proximo modelo
+                message = _error_message(_json_or_none(response)) or f"HTTP {response.status_code}"
+                await _discard(response)
+                last_error = f"{response.status_code} em {model}: {message}"
+                falha_upstream = (response.status_code, f"{model}: {message}")
+                state.log.emit(
+                    f"erro {response.status_code} em {model}: {message}"
+                    + (" -> proximo modelo" if rotation else "")
+                )
+                continue
+
             if response.status_code >= 400:
                 message = (
                     _error_message(_json_or_none(response))
@@ -627,7 +655,7 @@ async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstr
             state.log.emit(f"ok {model}")
             return Upstream(model=model, response=response)
 
-        if attempt >= attempts:
+        if attempt >= attempts or len(indisponiveis) == len(models) or not cota_esgotada:
             break
         wait = retry_after or fallback_wait
         state.log.emit(f"todos os modelos esgotados ({', '.join(models)}); aguardando {wait:.0f}s")
@@ -635,6 +663,24 @@ async def call_gemini(state: State, body: dict[str, Any], stream: bool) -> Upstr
         for model in models:  # libera o cooldown depois da espera
             state.cooldown.pop(model, None)
         retry_after = None
+
+    if len(indisponiveis) == len(models):
+        detalhes = "; ".join(f"{nome}: {motivo}" for nome, motivo in indisponiveis.items())
+        state.log.emit(f"nenhum modelo da lista esta disponivel: {detalhes}")
+        return Upstream(
+            error=_error_response(
+                404,
+                f"nenhum modelo da lista existe para esta chave ({detalhes}). "
+                "Atualize a lista com 'descobrir modelos pela chave'.",
+                "model_not_found",
+            )
+        )
+
+    if falha_upstream is not None and retry_after is None:
+        # sem 429 no caminho: o problema foi do upstream (rede/5xx), nao cota
+        status, message = falha_upstream
+        state.log.emit(f"falhou apos {attempts} tentativa(s): {message}")
+        return Upstream(error=_error_response(status, message))
 
     state.log.emit(f"falhou apos {attempts} tentativa(s): {last_error}")
     hint = f" Aguarde {retry_after:.0f}s." if retry_after else ""

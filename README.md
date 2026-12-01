@@ -131,7 +131,7 @@ Detalhes:
 `config.toml` (gerado pela TUI; veja `config.example.toml`):
 
 ```toml
-models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+models = ["gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-3-flash-preview"]
 port = 8787
 retry_wait = 65.0
 max_attempts = 2
@@ -139,7 +139,10 @@ api_key = ""
 upstream = "https://generativelanguage.googleapis.com/v1beta"
 ```
 
-- **Ordem importa**: o primeiro é o preferido. Lista vazia cai em `gemini-2.5-flash`.
+- **Ordem importa**: o primeiro é o preferido. Lista vazia cai no `gemini-3.8-flash`.
+- **Nomes envelhecem**: o Gemini aposenta modelos (`gemini-2.5-flash`, por exemplo,
+  já responde `404 no longer available`). Use **descobrir modelos pela chave** na TUI
+  quando aparecer 404.
 - **`retry_wait`**: espera em segundos quando *todos* os modelos retornaram 429.
 - **`max_attempts`**: quantas rodadas completas pela lista (2 = cada modelo é tentado
   até 2 vezes por requisição).
@@ -151,13 +154,22 @@ upstream = "https://generativelanguage.googleapis.com/v1beta"
 1. Tenta o modelo 1. **200** → devolve ao Cline, fim.
 2. **429** → não dorme. Marca o modelo em cooldown (pelo `Retry-After`, se houver) e
    tenta o modelo 2, depois o 3.
-3. Todas as tentativas da rodada terminaram em 429 → aí sim espera
+3. **404** (modelo aposentado ou fora da conta) → não insiste nesse nome: pula para o
+   próximo modelo da lista, imediatamente.
+4. **5xx** (`503 high demand`, `500`) → erro transitório do Gemini: pula para o próximo
+   modelo, sem esperar. Se todos derem 5xx, devolve o status original com a mensagem.
+5. Todas as tentativas da rodada terminaram em 429 → aí sim espera
    `Retry-After` (quando o Gemini informa) ou `retry_wait` e reinicia a rodada.
-4. Rodadas esgotadas → só então o proxy devolve **429** ao Cline, com `Retry-After`.
+6. Rodadas esgotadas → só então o proxy devolve **429** ao Cline, com `Retry-After`.
+7. Se **todos** os nomes da lista deram 404, devolve **404** com o motivo de cada um
+   (não adianta esperar: é só atualizar a lista).
 
 Modelos em cooldown são pulados nas requisições seguintes, então o Cline não queima
-uma chamada por requisição em modelo sabidamente esgotado. Erros que não são 429
-(400, 403, 404) são devolvidos na hora, com a mensagem original do Gemini.
+uma chamada por requisição em modelo sabidamente esgotado. Outros erros (400, 403)
+são devolvidos na hora, com a mensagem original do Gemini.
+
+A espera de `retry_wait` só acontece quando houve **429**; erro de rede (sem conexão)
+devolve **502** com a mensagem — nunca um 429 falso de "cota esgotada".
 
 ### Quando algo dá errado (nada fica em silêncio)
 
@@ -165,7 +177,7 @@ O proxy nunca fecha um stream fingindo que deu tudo certo. Se algo falhar, o
 cliente recebe um evento de erro e o log da TUI mostra o motivo:
 
 ```
-data: {"error": {"message": "gemini-2.5-flash: ...", "type": "upstream_error", "code": 502}}
+data: {"error": {"message": "gemini-3.8-flash: ...", "type": "upstream_error", "code": 502}}
 data: [DONE]
 ```
 
@@ -177,6 +189,8 @@ data: [DONE]
 | 180 s sem nenhum dado do Gemini (conexão morta) | evento de erro por timeout de leitura |
 | stream acaba sem `finishReason` | evento de erro `resposta incompleta` — nunca um `stop` falso |
 | resposta normal sem `candidates` (sem stream) | HTTP 502 com o motivo |
+| modelo com `503 high demand` / `500` | pula para o próximo da lista; se todos falharem, o status original |
+| sem conexão com o Gemini | HTTP 502 `erro de rede em <modelo>: ...` (sem esperar `retry_wait`) |
 
 O timeout de leitura do stream é próprio (`STREAM_READ_TIMEOUT = 180` s em
 `app/proxy.py`); chamadas sem stream seguem com os 900 s do cliente HTTP.
@@ -192,13 +206,13 @@ curl -s "https://generativelanguage.googleapis.com/v1beta/models" \
   | grep -o '"name": "models/[^"]*"'
 ```
 
-Copie os nomes sem o prefixo `models/` (ex.: `gemini-2.5-flash`). É esse nome que
+Copie os nomes sem o prefixo `models/` (ex.: `gemini-3.8-flash`). É esse nome que
 vai na lista de rotação.
 
 **2. Testar um modelo isolado** antes de colocar na lista:
 
 ```bash
-curl -s "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent" \
+curl -s "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent" \
   -H "x-goog-api-key: $GEMINI_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"contents":[{"role":"user","parts":[{"text":"responda apenas: ok"}]}]}' \
@@ -206,16 +220,17 @@ curl -s "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flas
 ```
 
 `200` com texto = modelo ok. `429` = cota estourada (veja o campo `retryDelay`).
-`404` = nome errado, ou modelo fora da sua conta/região.
+`404` = nome errado, modelo **aposentado** (a mensagem diz qual usar) ou fora da
+sua conta/região.
 
 **3. Configurar a rotação** (TUI ou `config.toml`):
 
-- TUI: menu **4 modelos** → `a gemini-2.5-flash`, `a gemini-2.5-pro`,
-  `a gemini-2.0-flash`; use `u`/`d` para ordenar (o primeiro é o preferido).
+- TUI: menu **4 modelos** → `a gemini-3.8-flash`, `a gemini-flash-lite-latest`,
+  `a gemini-3-flash-preview`; use `u`/`d` para ordenar (o primeiro é o preferido).
 - Ou edite `config.toml`:
 
 ```toml
-models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+models = ["gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-3-flash-preview"]
 ```
 
 **4. Testar pelo proxy** (o caminho que o Cline usa):
@@ -229,8 +244,10 @@ curl -s -i http://127.0.0.1:8787/v1/chat/completions \
 
 - `x-model-used` mostra qual modelo atendeu de fato.
 - Rotação: esgote a cota do primeiro modelo (chamadas repetidas) e olhe o log:
-  `429 em gemini-2.5-flash -> proximo modelo` seguido de `ok gemini-2.5-pro`.
-  Nome inválido **não** serve para esse teste: 404 não rotaciona.
+  `429 em gemini-3.8-flash -> proximo modelo` seguido de `ok gemini-flash-lite-latest`.
+- Modelo aposentado: ponha um nome morto (`gemini-2.0-flash`) como primeiro e use um
+  nome válido depois — o log mostra `404 em gemini-2.0-flash: ... -> proximo modelo`
+  e a resposta chega com `x-model-used` do modelo válido.
 - Fallback final: com `max_attempts = 1` e `retry_wait = 5` o log mostra
   `todos os modelos esgotados (...); aguardando 5s`, e o Cline só recebe `429` no fim.
 
@@ -257,7 +274,7 @@ No Cline (VS Code: engrenagem → **API Configuration**):
 | API Provider | `OpenAI Compatible` |
 | Base URL | `http://127.0.0.1:8787/v1` (ou a porta que você configurou) |
 | API Key | qualquer coisa, ex.: `proxy` (a chave real fica no proxy) |
-| Model ID | `gemini-2.5-flash` (o proxy ignora e usa a lista dele) |
+| Model ID | `gemini-3.8-flash` (o proxy ignora e usa a lista dele) |
 | Supports Images | marque se quiser enviar imagens |
 
 Essa configuração é **global** do Cline (fica no armazenamento global da extensão;
@@ -301,7 +318,8 @@ Cobrem: troca de modelo no 429, 429 final apenas quando tudo esgotou, modelo ún
 com espera, uso de `Retry-After` só no fallback, tradução de SSE, conversão de
 `tool_calls`, persistência do `config.toml` e montagem da TUI. Também cobrem as
 falhas do stream (erro no corpo, prompt bloqueado, queda de conexão, stream
-truncado) e o `index`/id estáveis das tool calls.
+truncado), o `index`/id estáveis das tool calls, a rotação por 404/5xx e erro de
+rede devolvendo 502 (sem espera).
 
 
 ## Limites conhecidos
@@ -323,6 +341,7 @@ truncado) e o `index`/id estáveis das tool calls.
 | `ERRO: nao subiu na porta 8787 (porta ocupada?)` | outro processo usa a porta: `pkill -f "python -m app"` ou troque a porta na TUI |
 | `401 ... Defina GEMINI_API_KEY` | chave ausente: exporte a variável ou preencha na TUI |
 | Cline recebe 429 | todos os modelos e tentativas esgotaram — veja o log; aumente `retry_wait`/lista |
+| `404 ... no longer available to new users` | modelo aposentado pelo Google: o proxy já pula para o próximo da lista; se todos caírem, use **descobrir modelos pela chave** |
 | Cline mostra erro no meio da resposta | é o proxy avisando: veja o log (queda de conexão, prompt bloqueado, timeout de 180 s ou resposta incompleta) |
 | `TUI indisponivel` | `pip install textual` ou use o menu de fallback: `python -m app --tui rich` |
 | Log cortado no celular | vire o aparelho na horizontal; a TUI se adapta |

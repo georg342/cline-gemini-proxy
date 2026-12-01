@@ -23,10 +23,10 @@ from .discovery import listar_modelos
 from .proxy import ProxyServer, State, new_state
 
 MODELOS_SUGERIDOS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
 ]
 
 AJUDA_MODELOS = "a <modelo> adiciona | r <n> remove | u <n> sobe | d <n> desce | Enter volta"

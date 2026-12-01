@@ -14,7 +14,7 @@ CONFIG_PATH = Path(
     os.environ.get("CLINE_PROXY_CONFIG") or PROJECT_ROOT / "config.toml"
 ).expanduser()
 
-DEFAULT_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+DEFAULT_MODELS = ["gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-3-flash-preview"]
 DEFAULT_PORT = 8787
 DEFAULT_RETRY_WAIT = 65.0
 DEFAULT_MAX_ATTEMPTS = 2

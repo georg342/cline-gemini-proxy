@@ -224,6 +224,86 @@ def tool_calls_de(resposta) -> list[dict]:
     ]
 
 
+def test_modelo_aposentado_404_rotaciona_para_o_proximo(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream):
+        if model == "morto":
+            return httpx.Response(
+                404,
+                json={"error": {"code": 404, "message": "no longer available to new users"}},
+            )
+        return ok_response(model)
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    with TestClient(proxy.create_app(state_with(["morto", "vivo"]))) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 200
+    assert resposta.headers["x-model-used"] == "vivo"
+    assert resposta.json()["choices"][0]["message"]["content"] == "ola de vivo"
+
+
+def test_todos_os_modelos_indisponiveis_devolve_404(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream):
+        return httpx.Response(
+            404, json={"error": {"code": 404, "message": "no longer available to new users"}}
+        )
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    with TestClient(proxy.create_app(state_with(["morto1", "morto2"]))) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 404
+    assert "nenhum modelo da lista existe" in resposta.text
+    assert "morto1" in resposta.text and "morto2" in resposta.text
+    assert "no longer available" in resposta.text
+
+
+def test_erro_503_transitorio_rotaciona_para_o_proximo(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream):
+        if model == "ocupado":
+            return httpx.Response(
+                503,
+                json={"error": {"code": 503, "message": "This model is experiencing high demand"}},
+            )
+        return ok_response(model)
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    with TestClient(proxy.create_app(state_with(["ocupado", "livre"]))) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 200
+    assert resposta.headers["x-model-used"] == "livre"
+
+
+def test_todos_503_devolve_o_erro_sem_esperar(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream):
+        return httpx.Response(503, json={"error": {"code": 503, "message": "high demand"}})
+
+    async def fake_wait(seconds):  # pragma: no cover - nao deve ser chamado
+        raise AssertionError("nao espera quando o erro nao e cota")
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    monkeypatch.setattr(proxy, "_wait", fake_wait)
+    with TestClient(proxy.create_app(state_with(["m1", "m2"], max_attempts=2))) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 503
+    assert "high demand" in resposta.text
+
+
+def test_erro_de_rede_nao_vira_429(monkeypatch):
+    async def fake_generate(client, config, model, payload, stream):
+        raise httpx.ConnectError("sem rede")
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    with TestClient(proxy.create_app(state_with(["m1"]))) as client:
+        resposta = post(client)
+
+    assert resposta.status_code == 502
+    assert "erro de rede" in resposta.text
+    assert "Cota esgotada" not in resposta.text
+
+
 def test_stream_com_erro_no_corpo_avisa_o_cliente(monkeypatch):
     # HTTP 200 com erro dentro do SSE: antes o cliente recebia resposta vazia e "stop".
     erro = {"error": {"code": 500, "message": "backend explodiu", "status": "INTERNAL"}}

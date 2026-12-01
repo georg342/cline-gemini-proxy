@@ -118,7 +118,7 @@ class ProxyTui(App[None]):
             yield Button("Descobrir modelos pela chave", id="discover", variant="default")
             yield Label("Modelos (1o = preferido, 429 passa para o proximo)")
             with Horizontal(id="linha-modelo"):
-                yield Input(placeholder="gemini-2.5-flash", id="novo")
+                yield Input(placeholder="gemini-3.8-flash", id="novo")
                 yield Button("+", id="add", compact=True)
             yield ListView(id="modelos")
             with Horizontal(id="linha-acoes"):
