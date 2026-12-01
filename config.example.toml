@@ -1,0 +1,18 @@
+# Copie para config.toml (o config.toml é ignorado pelo git).
+# Primeiro modelo = preferido; 429 passa para o proximo da lista.
+models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+
+# Porta local do proxy (Cline aponta para http://127.0.0.1:<porta>/v1)
+port = 8787
+
+# Espera em segundos quando TODOS os modelos da lista retornam 429
+retry_wait = 65.0
+
+# Quantas vezes cada modelo pode ser tentado por requisicao
+max_attempts = 2
+
+# Opcional: a TUI salva aqui. Vazio = usa GEMINI_API_KEY
+api_key = ""
+
+# Endpoint do Gemini
+upstream = "https://generativelanguage.googleapis.com/v1beta"
