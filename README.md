@@ -16,11 +16,12 @@ chave real, que nunca sai da máquina.
 ```
 app/__main__.py     abre a TUI (python -m app)
 app/tui.py          interface Textual (layout vertical, tela de celular)
+app/fallback_tui.py TUI de fallback: rich + prompt_toolkit (menu numerado)
 app/proxy.py        servidor FastAPI/Uvicorn + rotação e retry
 app/config.py       leitura/gravação do config.toml
 config.example.toml exemplo de configuração
 run.sh              atalho: ./run.sh
-tests/              pytest: rotação, fallback 429, stream, TUI
+tests/              pytest: rotação, fallback 429, stream, TUIs
 ```
 
 ## Instalação no Termux
@@ -32,7 +33,8 @@ cd cline-gemini-proxy
 pip install -r requirements.txt
 ```
 
-Dependências: `fastapi`, `uvicorn`, `httpx`, `textual`.
+Dependências: `fastapi`, `uvicorn`, `httpx`, `textual` (TUI principal), `rich` e
+`prompt_toolkit` (TUI de fallback).
 
 Chave da API (escolha **uma** opção):
 
@@ -64,6 +66,36 @@ Atalhos: `i` iniciar, `p` parar, `s` salvar, `q` sair (o proxy é derrubado ao s
 `Enter` no campo de modelo também adiciona. Cada mudança de modelo grava o
 `config.toml` na hora; um 429 aparece no log como
 `429 em gemini-2.5-flash -> proximo modelo`.
+
+### TUI de fallback (rich + prompt_toolkit)
+
+Se o Textual não roda no seu terminal (ou se você quiser algo mais leve), use o
+menu numerado:
+
+```bash
+python -m app --tui rich
+```
+
+Ele usa os mesmos `config.toml` e o mesmo proxy; só muda a cara. Se o Textual
+estiver ausente, o `python -m app` cai nesse menu automaticamente.
+
+```
+1 iniciar  2 parar  3 status
+4 modelos  5 config  6 log  7 salvar  0 sair
+```
+
+No menu **4 modelos** os comandos são:
+
+| Comando | Efeito |
+|---------|--------|
+| `a gemini-2.0-flash` | adiciona no fim da lista |
+| `r 2` | remove o modelo da posição 2 |
+| `u 2` | sobe o modelo da posição 2 |
+| `d 1` | desce o modelo da posição 1 |
+| `Enter` (vazio) | volta ao menu |
+
+O `prompt_toolkit` completa os nomes de modelo conhecidos com `Tab`, e o log do
+proxy continua aparecendo na tela enquanto ele roda.
 
 ## Rotação de modelos
 
@@ -97,6 +129,73 @@ upstream = "https://generativelanguage.googleapis.com/v1beta"
 Modelos em cooldown são pulados nas requisições seguintes, então o Cline não queima
 uma chamada por requisição em modelo sabidamente esgotado. Erros que não são 429
 (400, 403, 404) são devolvidos na hora, com a mensagem original do Gemini.
+
+### Configurar e testar os modelos do Gemini
+
+**1. Descobrir quais modelos a sua chave enxerga** (direto no Gemini, sem proxy):
+
+```bash
+export GEMINI_API_KEY="sua-chave"
+curl -s "https://generativelanguage.googleapis.com/v1beta/models" \
+  -H "x-goog-api-key: $GEMINI_API_KEY" \
+  | grep -o '"name": "models/[^"]*"'
+```
+
+Copie os nomes sem o prefixo `models/` (ex.: `gemini-2.5-flash`). É esse nome que
+vai na lista de rotação.
+
+**2. Testar um modelo isolado** antes de colocar na lista:
+
+```bash
+curl -s "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent" \
+  -H "x-goog-api-key: $GEMINI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"contents":[{"role":"user","parts":[{"text":"responda apenas: ok"}]}]}' \
+  | python -m json.tool | head -20
+```
+
+`200` com texto = modelo ok. `429` = cota estourada (veja o campo `retryDelay`).
+`404` = nome errado, ou modelo fora da sua conta/região.
+
+**3. Configurar a rotação** (TUI ou `config.toml`):
+
+- TUI: menu **4 modelos** → `a gemini-2.5-flash`, `a gemini-2.5-pro`,
+  `a gemini-2.0-flash`; use `u`/`d` para ordenar (o primeiro é o preferido).
+- Ou edite `config.toml`:
+
+```toml
+models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+```
+
+**4. Testar pelo proxy** (o caminho que o Cline usa):
+
+```bash
+curl -s -i http://127.0.0.1:8787/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"diga oi em uma palavra"}]}' \
+  | grep -i 'x-model-used\|content'
+```
+
+- `x-model-used` mostra qual modelo atendeu de fato.
+- Rotação: esgote a cota do primeiro modelo (chamadas repetidas) e olhe o log:
+  `429 em gemini-2.5-flash -> proximo modelo` seguido de `ok gemini-2.5-pro`.
+  Nome inválido **não** serve para esse teste: 404 não rotaciona.
+- Fallback final: com `max_attempts = 1` e `retry_wait = 5` o log mostra
+  `todos os modelos esgotados (...); aguardando 5s`, e o Cline só recebe `429` no fim.
+
+**5. Testar streaming** (como o Cline usa):
+
+```bash
+curl -sN http://127.0.0.1:8787/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"stream":true,"messages":[{"role":"user","content":"conte ate 3"}]}'
+```
+
+Sai uma sequência `data: {..."delta"...}` e termina em `data: [DONE]`.
+
+**6. Cotas**: cada modelo tem cota própria por minuto/dia. Por isso a lista precisa
+de modelos **diferentes** (o `clean()` remove duplicados). Se a cota diária de todos
+acabou, só resta esperar o reset — aí sim o proxy devolve 429 com `Retry-After`.
 
 ### Cline configuração global (uma vez, vale para qualquer pasta)
 
@@ -170,7 +269,7 @@ com espera, uso de `Retry-After` só no fallback, tradução de SSE, conversão 
 | `ERRO: nao subiu na porta 8787 (porta ocupada?)` | outro processo usa a porta: `pkill -f "python -m app"` ou troque a porta na TUI |
 | `401 ... Defina GEMINI_API_KEY` | chave ausente: exporte a variável ou preencha na TUI |
 | Cline recebe 429 | todos os modelos e tentativas esgotaram — veja o log; aumente `retry_wait`/lista |
-| `TUI indisponivel` | `pip install textual` (ou rode `python -m app --no-tui`) |
+| `TUI indisponivel` | `pip install textual` ou use o menu de fallback: `python -m app --tui rich` |
 | Log cortado no celular | vire o aparelho na horizontal; a TUI se adapta |
 
 ## Licença
