@@ -669,3 +669,40 @@ def test_log_leva_id_do_request(monkeypatch):
     assert len(ids) == 2  # um id por request
     assert all(re.match(r"\d\d:\d\d:\d\d \[\w{8}\] ", linha) for linha in state.log.lines())
 
+
+
+def test_requests_concorrentes_compartilham_estado(monkeypatch):
+    """dois requests simultaneos com asyncio.gather usando httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.create_app(state))) e o lifespan aberto manualmente; fake `_generate` que devolve 429 para 'm1' e ok para 'm2'; no fim: ambos 200, state.cooldown tem 'm1', e o total de chamadas por modelo e coerente (m1 tentado, m2 atendendo os dois)."""
+    import asyncio
+    import httpx
+
+    chamadas: list[str] = []
+
+    async def fake_generate(client, config, model, payload, stream):
+        chamadas.append(model)
+        if model == "m1":
+            return quota_response()
+        return ok_response(model)
+
+    monkeypatch.setattr(proxy, "_generate", fake_generate)
+    state = state_with(["m1", "m2"])
+    app = proxy.create_app(state)
+
+    async def run_test():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async with app.router.lifespan_context(app):
+                async def faz_req():
+                    return await client.post("/v1/chat/completions", json={"messages": MESSAGES})
+
+                resp1, resp2 = await asyncio.gather(faz_req(), faz_req())
+                return resp1, resp2
+
+    resp1, resp2 = asyncio.run(run_test())
+
+    assert resp1.status_code == 200
+    assert resp2.status_code == 200
+    assert "m1" in state.cooldown
+    assert chamadas.count("m1") >= 1
+    assert chamadas.count("m2") >= 1
+
+

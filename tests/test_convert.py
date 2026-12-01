@@ -207,6 +207,89 @@ def test_thought_signature_volta_ao_gemini_pelo_tool_call_id():
     assert part["thoughtSignature"] == assinatura
 
 
+
+def test_cache_frio_usa_bypass_oficial():
+    """Cache ThoughtSignatureCache vazio (simula proxy reiniciado) + historico com assistant/tool_calls => a part functionCall sai com thoughtSignature == proxy.SKIP_SIG e a part functionResponse tem o nome certo."""
+    body = {
+        "messages": [
+            {"role": "user", "content": "lista arquivos"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_frio_1",
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": '{"path": "."}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_frio_1", "content": "README.md"},
+        ]
+    }
+    cache = proxy.ThoughtSignatureCache()
+    payload = proxy.to_gemini_payload(body, signatures=cache)
+
+    model_content = payload["contents"][1]
+    assert model_content["role"] == "model"
+    assert model_content["parts"][0]["functionCall"]["name"] == "list_files"
+    assert model_content["parts"][0]["thoughtSignature"] == proxy.SKIP_SIG
+
+    tool_content = payload["contents"][2]
+    assert tool_content["role"] == "user"
+    assert tool_content["parts"][0]["functionResponse"]["name"] == "list_files"
+    assert tool_content["parts"][0]["functionResponse"]["response"] == {"content": "README.md"}
+
+
+def test_imagem_data_uri_vira_inline_data():
+    """content com image_url 'data:image/png;base64,AAA' => part {'inlineData': {'mimeType': 'image/png', 'data': 'AAA'}}."""
+    body = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "veja"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                ],
+            }
+        ]
+    }
+    payload = proxy.to_gemini_payload(body)
+    parts = payload["contents"][0]["parts"]
+    assert parts[0] == {"text": "veja"}
+    assert parts[1] == {"inlineData": {"mimeType": "image/png", "data": "AAA"}}
+
+
+def test_imagem_http_e_ignorada():
+    """image_url 'https://x/y.png' nao gera part nenhum (o content ja com um texto continua so com o texto)."""
+    body = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "veja"},
+                    {"type": "image_url", "image_url": {"url": "https://x/y.png"}},
+                ],
+            }
+        ]
+    }
+    payload = proxy.to_gemini_payload(body)
+    parts = payload["contents"][0]["parts"]
+    assert parts == [{"text": "veja"}]
+
+
+def test_thinking_com_max_tokens_pequeno_mantem_os_dois_campos():
+    """documenta o comportamento atual: reasoning_effort 'low' + max_tokens 20 => generationConfig tem thinkingConfig.thinkingBudget 2048 E maxOutputTokens 20 (o thinking come o orcamento; ver README)."""
+    body = {
+        "messages": [{"role": "user", "content": "oi"}],
+        "reasoning_effort": "low",
+        "max_tokens": 20,
+    }
+    payload = proxy.to_gemini_payload(body)
+    config = payload["generationConfig"]
+    assert config["maxOutputTokens"] == 20
+    assert config["thinkingConfig"] == {"thinkingBudget": 2048}
+
 def test_assinatura_desconhecida_cai_no_bypass_oficial():
     body = {
         "messages": [
