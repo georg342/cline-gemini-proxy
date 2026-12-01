@@ -11,6 +11,7 @@ RUN=${3:-}
 if [ -n "${NTIFY_URL:-}" ]; then
   if curl -s -m 15 -H "Title: $TITULO" -H "Priority: ${NTIFY_PRIORITY:-default}" \
        -H "Tags: robot" -d "$CORPO" "$NTIFY_URL" >/dev/null 2>&1; then
+    echo "$TITULO | $CORPO" >> "$HOME/.cline-notify.log"
     echo "aviso enviado (ntfy)"
     printf '\a'
     exit 0
@@ -24,6 +25,7 @@ if command -v termux-notification >/dev/null 2>&1; then
     exit 0
   fi
 fi
+echo "$TITULO | $CORPO" >> "$HOME/.cline-notify.log"
 if [ -n "$RUN" ]; then echo "$TITULO | $CORPO" >> "$RUN/AVISO.txt"; fi
 echo "aviso apenas local (sem NTIFY_URL e sem app Termux:API)"
 printf '\a'

@@ -793,7 +793,8 @@ async def call_gemini(
     client = state.client
     if client is None:  # pragma: no cover - so acontece sem lifespan
         return Upstream(error=_error_response(500, "cliente HTTP nao inicializado"))
-    if not config.resolved_api_key():
+    chaves = config.resolved_api_keys()
+    if not chaves:
         return Upstream(
             error=_error_response(
                 401, "Defina GEMINI_API_KEY ou informe a chave na TUI", "invalid_api_key"
@@ -807,7 +808,7 @@ async def call_gemini(
         )
 
     attempts = max(config.max_attempts, 1)
-    rotation = len(models) > 1
+    rotation = len(models) > 1 or len(chaves) > 1
     fallback_wait = max(config.retry_wait, 0.0)
     retry_after: float | None = None
     last_error = "cota esgotada"
@@ -822,92 +823,96 @@ async def call_gemini(
             if model in state.retirados or model in indisponiveis:
                 # ja foi dado como aposentado: nao volta para a rotacao
                 continue
-            now = time.monotonic()
-            ready_at = state.cooldown.get(model, 0.0)
-            if ready_at > now:
-                # Em cooldown conta como "sem cota": se a lista toda estiver
-                # assim, esperamos so o que falta para o primeiro liberar.
-                cota_esgotada = True
-                emit(f"pula {model}: cota esgotada por mais {ready_at - now:.0f}s")
-                continue
-            emit(f"tentativa {attempt}/{attempts} modelo {model}")
-            try:
-                response = await _generate(client, config, model, payload, stream)
-            except httpx.HTTPError as exc:
-                emit(f"erro de rede em {model}: {exc}")
-                last_error = f"erro de rede em {model}: {exc}"
-                falha_upstream = (502, last_error)
-                continue
+            for idx, chave in enumerate(chaves, start=1):
+                if chave in state.chaves_invalidas:
+                    continue
+                now = time.monotonic()
+                if (model, chave) in state.key_cooldown and state.key_cooldown[(model, chave)] > now:
+                    cota_esgotada = True
+                    emit(f"pula {model} chave #{idx}: cota esgotada por mais {state.key_cooldown[(model, chave)] - now:.0f}s")
+                    continue
+                ready_at = state.cooldown.get(model, 0.0)
+                if ready_at > now:
+                    cota_esgotada = True
+                    emit(f"pula {model}: cota esgotada por mais {ready_at - now:.0f}s")
+                    continue
+                emit(f"tentativa {attempt}/{attempts} modelo {model} chave #{idx}")
+                try:
+                    response = await _generate(client, config, model, payload, stream, api_key=chave)
+                except httpx.HTTPError as exc:
+                    emit(f"erro de rede em {model} chave #{idx}: {exc}")
+                    last_error = f"erro de rede em {model} chave #{idx}: {exc}"
+                    falha_upstream = (502, last_error)
+                    continue
 
-            if response.status_code == 429:
-                cota_esgotada = True
-                # 429 nao e stream: o corpo e um JSON finito com o RetryInfo.
-                # Ler antes de descartar e o unico jeito de aproveitar o atraso
-                # que o Google pede (o header retry-after quase nunca vem).
-                await _discard(response)
-                delay = _retry_after(response, _json_or_none(response))
-                if delay is not None:
-                    retry_after = delay  # vale o ultimo pedido, nao o maior
-                state.cooldown[model] = time.monotonic() + (delay or fallback_wait)
-                emit(
-                    f"429 em {model}"
-                    + (f" (retry-after {delay:.0f}s)" if delay else "")
-                    + (" -> proximo modelo" if rotation else "")
-                )
-                last_error = f"429 em {model}"
-                continue
+                if response.status_code == 429:
+                    cota_esgotada = True
+                    await _discard(response)
+                    delay = _retry_after(response, _json_or_none(response))
+                    if delay is not None:
+                        retry_after = delay
+                    state.key_cooldown[(model, chave)] = time.monotonic() + (delay or fallback_wait)
+                    state.cooldown[model] = time.monotonic() + (delay or fallback_wait)
+                    emit(
+                        f"429 em {model} chave #{idx}"
+                        + (f" (retry-after {delay:.0f}s)" if delay else "")
+                        + (" -> proxima chave/modelo" if rotation else "")
+                    )
+                    last_error = f"429 em {model} chave #{idx}"
+                    continue
 
-            if response.status_code == 404:
-                # modelo aposentado ou fora da conta: repetir nunca ajuda, entao
-                # ele sai da rotacao ate o proxy reiniciar.
-                message = _error_message(_json_or_none(response)) or f"HTTP 404 de {model}"
-                await _discard(response)
-                indisponiveis[model] = message
-                state.retirados[model] = message
-                last_error = f"404 em {model}: {message}"
-                emit(f"404 em {model}: {message} -> retirado da rotacao")
-                continue
+                if response.status_code in (401, 403):
+                    message = _error_message(_json_or_none(response)) or f"HTTP {response.status_code}"
+                    await _discard(response)
+                    state.chaves_invalidas.add(chave)
+                    emit(f"erro {response.status_code} em {model} chave #{idx}: {message} -> chave descartada")
+                    last_error = f"erro {response.status_code} em {model} chave #{idx}: {message}"
+                    continue
 
-            if response.status_code >= 500:
-                # erro transitorio do Gemini (503 high demand, 500): proximo modelo
-                message = _error_message(_json_or_none(response)) or f"HTTP {response.status_code}"
-                await _discard(response)
-                last_error = f"{response.status_code} em {model}: {message}"
-                falha_upstream = (response.status_code, f"{model}: {message}")
-                emit(
-                    f"erro {response.status_code} em {model}: {message}"
-                    + (" -> proximo modelo" if rotation else "")
-                )
-                continue
+                if response.status_code == 404:
+                    message = _error_message(_json_or_none(response)) or f"HTTP 404 de {model}"
+                    await _discard(response)
+                    indisponiveis[model] = message
+                    state.retirados[model] = message
+                    last_error = f"404 em {model}: {message}"
+                    emit(f"404 em {model}: {message} -> retirado da rotacao")
+                    break
 
-            if response.status_code == 400:
-                # 400 (ex: thinking/tools nao suportados por um modelo heterogeneo):
-                # rotaciona para o proximo modelo em vez de matar a requisicao inteira,
-                # registrando o erro para que, se todos derem 400, o cliente receba o erro real.
-                # 401/403 continuam devolvendo na hora (chave invalida).
-                message = (
-                    _error_message(_json_or_none(response))
-                    or f"HTTP 400 de {model}"
-                )
-                emit(f"400 em {model}: {message}" + (" -> proximo modelo" if rotation else ""))
-                await _discard(response)
-                last_error = f"400 em {model}: {message}"
-                falha_cliente = (400, message)
-                continue
+                if response.status_code >= 500:
+                    message = _error_message(_json_or_none(response)) or f"HTTP {response.status_code}"
+                    await _discard(response)
+                    last_error = f"{response.status_code} em {model}: {message}"
+                    falha_upstream = (response.status_code, f"{model}: {message}")
+                    emit(
+                        f"erro {response.status_code} em {model}: {message}"
+                        + (" -> proximo modelo" if rotation else "")
+                    )
+                    break
 
-            if response.status_code >= 400:
-                message = (
-                    _error_message(_json_or_none(response))
-                    or f"HTTP {response.status_code} de {model}"
-                )
-                emit(f"erro {response.status_code} em {model}: {message}")
-                await _discard(response)
-                return Upstream(
-                    error=_error_response(response.status_code, message), signatures=assinaturas
-                )
+                if response.status_code == 400:
+                    message = (
+                        _error_message(_json_or_none(response))
+                        or f"HTTP 400 de {model}"
+                    )
+                    emit(f"400 em {model}: {message}" + (" -> proximo modelo" if rotation else ""))
+                    await _discard(response)
+                    last_error = f"400 em {model}: {message}"
+                    falha_cliente = (400, message)
+                    break
 
-            emit(f"ok {model}")
-            return Upstream(model=model, response=response, signatures=assinaturas)
+                if response.status_code >= 400:
+                    message = (
+                        _error_message(_json_or_none(response))
+                        or f"HTTP {response.status_code} de {model}"
+                    )
+                    emit(f"erro {response.status_code} em {model}: {message}")
+                    await _discard(response)
+                    return Upstream(
+                        error=_error_response(response.status_code, message), signatures=assinaturas
+                    )
+
+                emit(f"ok {model} chave #{idx}")
+                return Upstream(model=model, response=response, signatures=assinaturas)
 
         vivos = [m for m in models if m not in state.retirados and m not in indisponiveis]
         if attempt >= attempts or not cota_esgotada or not vivos:
