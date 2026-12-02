@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # Roda UM arquivo de prompt pelo cline usando o proxy Gemini e avisa no fim.
 #
-# Uso: scripts/run-task.sh <arquivo.md> [--cwd DIR] [--rounds N] [--model M] [--port P]
+# Uso: scripts/run-task.sh <arquivo.md> [--cwd DIR] [--rounds N] [--model M] [--port P] [--validador juiz|agente|off]
 # Aviso: termux-notification (se instalado) > NTIFY_URL (ntfy/webhook) > bell + arquivo DONE.
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -12,12 +12,14 @@ cd "$REPO" || exit 1
 PROMPT=""; CWD="$PWD"; ROUNDS=1
 MODEL=${MODEL:-gemini-flash-lite-latest}
 PORT=${PORT:-}
+VALIDADOR=${VALIDADOR:-juiz}
 while [ $# -gt 0 ]; do
   case "$1" in
     --cwd) CWD=$2; shift 2 ;;
     --rounds) ROUNDS=$2; shift 2 ;;
     --model) MODEL=$2; shift 2 ;;
     --port) PORT=$2; shift 2 ;;
+    --validador) VALIDADOR=$2; shift 2 ;;
     *) PROMPT=$1; shift ;;
   esac
 done
@@ -152,14 +154,27 @@ CHECK=$?
 [ "$CHECK" -gt 1 ] && PROBLEMAS="$PROBLEMAS check-entrega=erro($CHECK)"
 [ -n "$ENTREGA" ] && PROBLEMAS="$PROBLEMAS $ENTREGA"
 PROBLEMAS=${PROBLEMAS# }
+
+# Juiz LLM por ultimo, e so quando as travas mecanicas passaram: ele responde o que
+# bytes e sintaxe nao respondem ("o objetivo foi cumprido?"). O veredito SO reprova.
+# modo juiz = uma requisicao no proxy; modo agente = um cline inteiro, somente leitura.
+if [ -z "$PROBLEMAS" ] && [ "${VALIDADOR:-juiz}" != off ]; then
+  JULGAMENTO=$("$REPO/scripts/valida.sh" "$PROMPT" "$CWD" "$PORT" "$RUN" "$VALIDADOR")
+  VCHECK=$?
+  [ "$VCHECK" -gt 1 ] && PROBLEMAS="validador=erro($VCHECK)"
+  [ -n "$JULGAMENTO" ] && PROBLEMAS="$PROBLEMAS $JULGAMENTO"
+  PROBLEMAS=${PROBLEMAS# }
+  echo "validador=${JULGAMENTO:-PASS}" >> "$RUN/summary.txt"
+fi
 if [ -n "$PROBLEMAS" ]; then echo "falta=${PROBLEMAS# }" >> "$RUN/summary.txt"; fi
 echo "DONE dur=${DUR}s run=$RUN" >> "$RUN/summary.txt"
 touch "$RUN/DONE"
 
-RESUMO=$(grep -E '^(iter|pytest|abertos|falta|DONE)' "$RUN/summary.txt" | tr '\n' ' ')
+RESUMO=$(grep -E '^(iter|pytest|abertos|validador|falta|DONE)' "$RUN/summary.txt" | tr '\n' ' ')
 TITULO="Cline ok: $(basename "$PROMPT" .md) ${DUR}s"
 case "$RESUMO" in
   *falta=*) TITULO="Cline SEM ENTREGA: $(basename "$PROMPT" .md) ${DUR}s" ;;
+  *validador=FAIL*) TITULO="Cline REPROVADO PELO VALIDADOR: $(basename "$PROMPT" .md) ${DUR}s" ;;
   *"abertos=0"*) TITULO="Cline PRONTO: $(basename "$PROMPT" .md) ${DUR}s" ;;
   *abertos=*) TITULO="Cline PENDENTE: $(basename "$PROMPT" .md) ${DUR}s" ;;
 esac

@@ -146,6 +146,11 @@ Ao usar o `cline` CLI em modo `--json` ou automação via Termux, atente-se a:
   - `RELATORIO-LOOP.md` escrito **nesta** execução.
   Fora disso a notificação vem como `Cline SEM ENTREGA` e a tarefa cai em `tasks/failed/`. O checker roda sozinho: `scripts/check-entrega.sh <cwd> <prompt> <run.info> [linha-do-pytest]`.
 - **Pool seco**: antes de rodar, `run-task.sh` lê `/health` e aborta se todos os modelos estão em cooldown ou retirados. Rodar no modelo mais raso da lista foi o que produziu o padding da v3 (7 de 8 modelos em cooldown de 7h45).
+- **Juiz validador (ligado por padrão)**: trava mecânica mede volume, sintaxe e escrita — não responde "o pedido foi feito". Depois das travas, `scripts/valida.sh` monta um dossiê (objetivo original + medidas no disco + `RELATORIO-LOOP.md` do autor marcado **SUSPEITO**) e exige um veredito `VEREDITO: PASS|FAIL` com `FALTANDO: n`:
+  - `--validador juiz` (padrão) — **uma** requisição no proxy, sem iteração, ~10 s;
+  - `--validador agente` — um segundo `cline` somente leitura (`--data-dir` isolado); reprova se ele escrever ou editar qualquer arquivo fora do `VEREDITO.md`;
+  - `--validador off` — desliga.
+  O veredito **só reprova**: nunca aprova o que as travas mecânicas reprovaram, e falha do validador (`sem-resposta`, `sem-veredito`) também reprova. Título da notificação vira `Cline REPROVADO PELO VALIDADOR` e a tarefa cai em `tasks/failed/`. Custo: no modo juiz, uma chamada; no modo agente, um run inteiro.
 - **Escrita por shell**: o prompt leva `scripts/style-adhd.txt`, que proíbe heredoc/`cat >`/`touch` e manda usar a ferramenta `editor` (read-before-write). Foi assim que a v3 criou 7 arquivos vazios sem nenhum erro visível.
 
 ## Rotação de modelos
