@@ -135,6 +135,9 @@ Ao usar o `cline` CLI em modo `--json` ou automação via Termux, atente-se a:
 - **Retomada de sessão (`--id`)**: O Cline CLI não retoma sessões (`--id <session>`) sem um TTY (terminal interativo) nesta versão. Em scripts puramente headless, você deve iniciar uma sessão nova ou garantir que o ambiente emule um terminal.
 - **Processos órfãos**: O agente pode deixar processos em background se for interrompido abruptamente (ex: `SIGKILL`). Verifique o `ps` periodicamente.
 - **Persistência de chave (`-k`)**: Usar `-k <chave>` no CLI grava o `lastUsedProvider` no `providers.json` do Cline, o que pode sobrescrever configurações globais indesejadamente.
+- **Estado compartilhado (`--data-dir`)**: sem `--data-dir`, toda sessão headless grava em `~/.cline/data/sessions`, o mesmo diretório do chat interativo — e as seções passam a mostrar as mensagens, pensamentos e edições umas das outras. `scripts/run-task.sh` isola cada execução em `.runs/<run>/cline/data`.
+- **Dois agentes na mesma pasta**: dois `cline` rodando no mesmo `cwd` desfazem a edição um do outro, misturam os logs no mesmo arquivo e os dois relatam sucesso. `scripts/run-task.sh` trava por `cwd` (`.runs/locks/cwd-<hash>.lock`, `flock`); `scripts/queue.sh` só aceita uma instância (`.runs/.queue.lock`) e reserva o prompt em `tasks/running/` antes de rodar.
+- **Prova de entrega, não resumo**: o agente relata arquivo que não escreveu (aconteceu na v2 e na v3). `scripts/run-task.sh` só considera o run pronto se o `RELATORIO-LOOP.md` tiver sido escrito nesta execução **e** se os tamanhos declarados na 4ª linha do prompt passarem — `minimos: index.html=14000 css/*.css=1500 js/*.js=400`. Fora disso a notificação vem como `Cline SEM ENTREGA` e a tarefa cai em `tasks/failed/`.
 
 ## Rotação de modelos
 

@@ -16,3 +16,4 @@ config.toml
 .runs/
 tasks/done/
 tasks/failed/
+tasks/running/

@@ -29,5 +29,4 @@ echo "$TITULO | $CORPO" >> "$HOME/.cline-notify.log"
 if [ -n "$RUN" ]; then echo "$TITULO | $CORPO" >> "$RUN/AVISO.txt"; fi
 echo "aviso apenas local (sem NTIFY_URL e sem app Termux:API)"
 printf '\a'
-[ "$AVISOU" = 1 ] && echo "aviso enviado: $TITULO" || echo "aviso apenas local (sem app Termux:API e sem NTIFY_URL)"
 exit 0
