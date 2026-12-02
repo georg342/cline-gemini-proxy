@@ -152,6 +152,7 @@ Ao usar o `cline` CLI em modo `--json` ou automação via Termux, atente-se a:
   - `--validador off` — desliga.
   O veredito **só reprova**: nunca aprova o que as travas mecânicas reprovaram, e falha do validador (`sem-resposta`, `sem-veredito`) também reprova. Título da notificação vira `Cline REPROVADO PELO VALIDADOR` e a tarefa cai em `tasks/failed/`. Custo: no modo juiz, uma chamada; no modo agente, um run inteiro.
 - **Escrita por shell**: o prompt leva `scripts/style-adhd.txt`, que proíbe heredoc/`cat >`/`touch` e manda usar a ferramenta `editor` (read-before-write). Foi assim que a v3 criou 7 arquivos vazios sem nenhum erro visível.
+- **Browser de verdade na entrega**: entrega com `index.html` também passa pelo Chromium (Alpine + proot-distro), porque grepar HTML não prova que a página abre. `scripts/browser-check.sh <cwd>` roda `audita.mjs` dentro do container, abre `file://<cwd>/index.html` e reprova com `browser=sem-css`, `browser=sem-titulo`, `browser=h1=`, `browser=ref-morto(...)`, `browser=erro-js(...)` ou `browser=indisponivel` quando o browser não sobe. É code mode: um script, N páginas, zero chamada de modelo. Desligar numa emergência: `SEM_BROWSER=1`.
 
 ## Rotação de modelos
 

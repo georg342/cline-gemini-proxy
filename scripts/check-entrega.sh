@@ -18,6 +18,7 @@ if [ $# -lt 3 ]; then
   echo "uso: check-entrega.sh <cwd> <prompt> <run.info> [linha-do-pytest]" >&2
   exit 2
 fi
+REPO=$(cd "$(dirname "$0")/.." && pwd)
 CWD=$1
 PROMPT=$2
 RUNINFO=$3
@@ -102,6 +103,17 @@ for padrao in $padroes; do
     confere_sintaxe "$CWD/$arq" || PROBLEMAS="$PROBLEMAS sintaxe=$arq"
   done
 done
+
+# 4b. Browser de verdade, so quando a entrega tem index.html: um script roda o
+#     Chromium do Alpine (proot) e devolve o que ele ve -- titulo, h1, CSS
+#     linkado, referencia morta, erro de console. Sem chamada de modelo no meio.
+#     browser nao subir tambem reprova: silencio nao passa por entrega.
+if [ -f "$CWD/index.html" ] && [ "${SEM_BROWSER:-0}" != 1 ]; then
+  NAVEGADOR=$("$REPO/scripts/browser-check.sh" "$CWD" 2>/dev/null)
+  NCHECK=$?
+  [ "$NCHECK" -gt 1 ] && NAVEGADOR="browser=erro($NCHECK)"
+  [ -n "$NAVEGADOR" ] && PROBLEMAS="$PROBLEMAS $NAVEGADOR"
+fi
 
 # 5. Testes existentes no cwd: entrega com suite quebrada nao conta.
 case "${PYTEST:-}" in

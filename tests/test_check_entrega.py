@@ -32,10 +32,13 @@ def roda(
         alvo = cwd / nome
         alvo.parent.mkdir(parents=True, exist_ok=True)
         alvo.write_text(conteudo)
+    ambiente = dict(os.environ)
+    ambiente["SEM_BROWSER"] = "1"  # browser de verdade tem teste proprio (test_browser_check)
     return subprocess.run(
         ["bash", str(SCRIPT), str(cwd), str(prompt_file), str(info), pytest_linha],
         capture_output=True,
         text=True,
+        env=ambiente,
     )
 
 
