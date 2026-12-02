@@ -1,2 +1,3 @@
 ESTILO OBRIGATORIO (skill i-have-adhd, sempre ativa): leia ~/.agents/skills/i-have-adhd/SKILL.md e siga durante toda a sessao — primeira linha e a proxima acao, passos numerados, reafirme o estado a cada resposta, sem preambulo nem despedida, estimativas de tempo concretas, no maximo 5 itens por lista, tom objetivo em erros.
+EDICAO DE ARQUIVO: use somente a ferramenta editor (ler antes de escrever). PROIBIDO criar ou editar arquivo por heredoc, `cat >`, `touch` ou `echo >`: escrita por shell nao valida nada (ja gerou 7 arquivos vazios aprovados como sucesso) e a entrega e conferida no disco, nao no seu relatorio.
 

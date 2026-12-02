@@ -87,9 +87,22 @@ done
 if [ "$OK" != 1 ]; then echo "proxy nao subiu em nenhuma porta a partir de $PORT" >&2; exit 1; fi
 printf 'porta=%s\n' "$PORT" >> "$RUN/run.info"
 
+# Pool seco nao e detalhe operacional: em 01/12 sete de oito modelos estavam em
+# cooldown de 7h45 e a tarefa saiu no modelo mais raso -- a entrega virou padding.
+# Melhor abortar agora do que queimar as iteracoes no pior modelo da lista.
+livres=$(python -c 'import json, sys, urllib.request as u
+h = json.load(u.urlopen("http://127.0.0.1:%s/health" % sys.argv[1], timeout=5))
+mortos = set(h.get("retired") or {}) | {k.split(" ")[0] for k in (h.get("keys_in_cooldown") or {})}
+print(len(set(h.get("models") or []) - mortos))' "$PORT" 2>/dev/null || echo 0)
+if [ "${livres:-0}" -lt 1 ]; then
+  echo "[run-task] pool sem chave livre (/health: todos os modelos em cooldown ou retirados); abortando sem rodar" >&2
+  exit 1
+fi
+
 cline auth openai-compatible -b "http://127.0.0.1:$PORT/v1" -k proxy -m "$MODEL" --data-dir "$CLINE_DATA" > "$RUN/auth.log" 2>&1 || true
 
 INICIO=$(date +%s)
+PYTEST_LINHA=""
 : > "$RUN/summary.txt"
 
 # Relatorio velho nao vale: um RELATORIO-LOOP.md de run anterior (stub inclusive)
@@ -108,7 +121,8 @@ for r in $(seq 1 "$ROUNDS"); do
   FINISH=$(grep -o '"finishReason": "[a-z]*"' "$RUN/r$r.log" | tail -1)
   echo "iter=${ITER:-?} ${FINISH}" >> "$RUN/summary.txt"
   if [ -d "$CWD/tests" ]; then
-    echo "pytest=$(cd "$CWD" && python -m pytest -q 2>&1 | tail -1)" >> "$RUN/summary.txt"
+    PYTEST_LINHA=$(cd "$CWD" && python -m pytest -q 2>&1 | tail -1)
+    echo "pytest=$PYTEST_LINHA" >> "$RUN/summary.txt"
   fi
   echo "diff=$(cd "$CWD" && git diff --stat 2>/dev/null | tail -1)" >> "$RUN/summary.txt"
   echo "proxy: ok=$(grep -c '] ok ' "$RUN/proxy.log") 429=$(grep -c '429 em' "$RUN/proxy.log") 503=$(grep -c 'erro 503' "$RUN/proxy.log") 404=$(grep -c '404 em' "$RUN/proxy.log") retirados=$(grep -c 'retirado da rotacao' "$RUN/proxy.log") pula=$(grep -c 'pula ' "$RUN/proxy.log")" >> "$RUN/summary.txt"
@@ -122,33 +136,22 @@ for r in $(seq 1 "$ROUNDS"); do
 done
 DUR=$(( $(date +%s) - INICIO ))
 
-# Entrega so conta se o disco provar. Dois tipos de prova, os dois objetivos:
+# Entrega so conta se o disco provar, e a prova nao depende da linguagem da tarefa:
+# scripts/check-entrega.sh le minimos:/exige: do prompt, confere sintaxe por
+# extensao, exige arquivo escrito nesta execucao e pytest verde quando existe
+# tests/. Aqui fica so a prova que precisa do relogio deste run.
 # 1) RELATORIO-LOOP.md escrito nesta execucao (agente as vezes relata o que nao
 #    escreveu: aconteceu na v2 e na v3);
-# 2) tamanhos minimos declarados no proprio prompt, nas 10 primeiras linhas:
-#      minimos: index.html=14000 css/*.css=1500 js/*.js=400
-#    Arquivo abaixo do minimo ou glob sem nenhum arquivo = entrega incompleta,
-#    mesmo que o agente tenha chamado submit_and_exit dizendo que esta pronto.
+# 2) o resto em scripts/check-entrega.sh.
 PROBLEMAS=""
 if ! relatorio_desta_execucao "$CWD/RELATORIO-LOOP.md" "$INICIO"; then
-  PROBLEMAS="$PROBLEMAS relatorio=nao-escrito"
+  PROBLEMAS="relatorio=nao-escrito"
 fi
-MINIMOS=$(head -10 "$PROMPT" | grep -m1 '^minimos:' | cut -d: -f2-)
-for item in ${MINIMOS:-}; do
-  padrao=${item%%=*}
-  minimo=${item##*=}
-  alvos=$(cd "$CWD" && ls -d $padrao 2>/dev/null)
-  if [ -z "$alvos" ]; then
-    PROBLEMAS="$PROBLEMAS ausente=$padrao"
-    continue
-  fi
-  for arq in $alvos; do
-    bytes=$(wc -c < "$CWD/$arq" 2>/dev/null || echo 0)
-    if [ "${bytes:-0}" -lt "${minimo:-0}" ]; then
-      PROBLEMAS="$PROBLEMAS minimo=$arq(${bytes}<$minimo)"
-    fi
-  done
-done
+ENTREGA=$("$REPO/scripts/check-entrega.sh" "$CWD" "$PROMPT" "$RUN/run.info" "$PYTEST_LINHA")
+CHECK=$?
+[ "$CHECK" -gt 1 ] && PROBLEMAS="$PROBLEMAS check-entrega=erro($CHECK)"
+[ -n "$ENTREGA" ] && PROBLEMAS="$PROBLEMAS $ENTREGA"
+PROBLEMAS=${PROBLEMAS# }
 if [ -n "$PROBLEMAS" ]; then echo "falta=${PROBLEMAS# }" >> "$RUN/summary.txt"; fi
 echo "DONE dur=${DUR}s run=$RUN" >> "$RUN/summary.txt"
 touch "$RUN/DONE"

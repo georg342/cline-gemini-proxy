@@ -137,7 +137,16 @@ Ao usar o `cline` CLI em modo `--json` ou automação via Termux, atente-se a:
 - **Persistência de chave (`-k`)**: Usar `-k <chave>` no CLI grava o `lastUsedProvider` no `providers.json` do Cline, o que pode sobrescrever configurações globais indesejadamente.
 - **Estado compartilhado (`--data-dir`)**: sem `--data-dir`, toda sessão headless grava em `~/.cline/data/sessions`, o mesmo diretório do chat interativo — e as seções passam a mostrar as mensagens, pensamentos e edições umas das outras. `scripts/run-task.sh` isola cada execução em `.runs/<run>/cline/data`.
 - **Dois agentes na mesma pasta**: dois `cline` rodando no mesmo `cwd` desfazem a edição um do outro, misturam os logs no mesmo arquivo e os dois relatam sucesso. `scripts/run-task.sh` trava por `cwd` (`.runs/locks/cwd-<hash>.lock`, `flock`); `scripts/queue.sh` só aceita uma instância (`.runs/.queue.lock`) e reserva o prompt em `tasks/running/` antes de rodar.
-- **Prova de entrega, não resumo**: o agente relata arquivo que não escreveu (aconteceu na v2 e na v3). `scripts/run-task.sh` só considera o run pronto se o `RELATORIO-LOOP.md` tiver sido escrito nesta execução **e** se os tamanhos declarados na 4ª linha do prompt passarem — `minimos: index.html=14000 css/*.css=1500 js/*.js=400`. Fora disso a notificação vem como `Cline SEM ENTREGA` e a tarefa cai em `tasks/failed/`.
+- **Prova de entrega, não resumo**: o agente relata arquivo que não escreveu (aconteceu na v2 e na v3) e `submit_and_exit` é auto-declaração, não verificação. `scripts/run-task.sh` só marca `PRONTO` quando `scripts/check-entrega.sh` prova no disco — e a prova vale para qualquer tipo de arquivo (.py, .sql, .css, .md):
+  - `minimos: app.py=800 css/*.css=1500` — bytes **sem espaço**; enchente de espaço/tab não paga a conta (a v3 passou com 14567 bytes e 524 úteis);
+  - `exige: schema.sql=CREATE_TABLE:5` — mínimo de ocorrências de um padrão no arquivo (pega padding feito de texto repetido);
+  - sintaxe de todo arquivo declarado, pela extensão: `.py` (`compile()`), `.js` (`node --check`), `.json` (`json.tool`), `.sh` (`bash -n`), `.toml` (`tomllib`);
+  - algum arquivo do `cwd` mais novo que o `run.info` — quem só escreveu o relatório não entregou;
+  - `pytest` verde quando existe `tests/` no `cwd`;
+  - `RELATORIO-LOOP.md` escrito **nesta** execução.
+  Fora disso a notificação vem como `Cline SEM ENTREGA` e a tarefa cai em `tasks/failed/`. O checker roda sozinho: `scripts/check-entrega.sh <cwd> <prompt> <run.info> [linha-do-pytest]`.
+- **Pool seco**: antes de rodar, `run-task.sh` lê `/health` e aborta se todos os modelos estão em cooldown ou retirados. Rodar no modelo mais raso da lista foi o que produziu o padding da v3 (7 de 8 modelos em cooldown de 7h45).
+- **Escrita por shell**: o prompt leva `scripts/style-adhd.txt`, que proíbe heredoc/`cat >`/`touch` e manda usar a ferramenta `editor` (read-before-write). Foi assim que a v3 criou 7 arquivos vazios sem nenhum erro visível.
 
 ## Rotação de modelos
 
